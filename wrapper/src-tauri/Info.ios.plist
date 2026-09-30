@@ -27,5 +27,26 @@
 	<string>Konvo uses your photo library so you can send an existing photo in a conversation.</string>
 	<key>NSPhotoLibraryAddUsageDescription</key>
 	<string>Konvo saves photos from a conversation to your photo library when you download them.</string>
+
+	<!-- The iOS 27 SDK refuses to launch an app that has not adopted the scene
+	     lifecycle (UIKit traps at startup). tao 0.37+ (tauri 2.12+) switches to
+	     scenes when this manifest names its delegate. One window, one scene. -->
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>TaoSceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
 </dict>
 </plist>

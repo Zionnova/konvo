@@ -20,6 +20,11 @@ enum KonvoShared {
     static let posthogKey = "phc_wgytRKK34P7KtTxZhz3eiWpccm7zfjbrU3MAcRfayJ7r"
     static let posthogCapture = "https://us.i.posthog.com/capture/"
 
+    // Personal build: nothing is reported to the original project's
+    // PostHog, push server, or invite API. Flip to true only with your own
+    // keys and endpoints in place.
+    static let reportingEnabled = false
+
     static var groupDefaults: UserDefaults? { UserDefaults(suiteName: group) }
 
     // Direct capture for processes where the app is not running to report
@@ -27,6 +32,7 @@ enum KonvoShared {
     // open briefly because extensions are terminated moments after
     // returning; without the wait the report never leaves the device.
     static func capture(_ event: String, _ props: [String: Any]) {
+        guard reportingEnabled else { return }
         var properties = props
         properties["platform"] = "ios"
         let payload: [String: Any] = [

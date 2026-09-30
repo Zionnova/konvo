@@ -25,7 +25,8 @@ st=os.stat(IPA); check(st.st_mtime>BUILD_START,'IPA fresh (%.1f min, %.1f MB)'%(
 z=zipfile.ZipFile(IPA); names=z.namelist()
 app=[n for n in names if re.match(r'Payload/[^/]+\.app/Info\.plist$',n)][0]; appdir=app.rsplit('/',1)[0]
 pls=[app]+[n for n in names if re.match(re.escape(appdir)+r'/PlugIns/[^/]+\.appex/Info\.plist$',n)]
-check(len(pls)==4,'app + 3 appexes (%d)'%len(pls))
+# Personal build: the three Screen Time extensions were removed (free Apple ID).
+check(len(pls)==1,'app, no appexes (%d)'%len(pls))
 for p in pls:
     d=plistlib.loads(z.read(p)); check(d.get('CFBundleShortVersionString')==expected_version and d.get('CFBundleVersion')==expected_build,'%s %s(%s)'%(p.split('/')[-2],d.get('CFBundleShortVersionString'),d.get('CFBundleVersion')))
 binary=z.read(appdir+'/'+plistlib.loads(z.read(app))['CFBundleExecutable'])

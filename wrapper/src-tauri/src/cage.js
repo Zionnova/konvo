@@ -618,6 +618,20 @@
       }
       return;
     }
+    // TEMPORARY PROBE (remove before shipping): what sits at the top
+    // when no title is found. Lengths, tags and positions only.
+    try {
+      var top = [];
+      for (var j = 0; j < els.length && top.length < 12; j++) {
+        var q = els[j].getBoundingClientRect();
+        if (els[j].childElementCount || q.width === 0 || q.top < 0 || q.top > 140) continue;
+        var tx = (els[j].textContent || "").trim();
+        if (!tx) continue;
+        top.push([els[j].tagName.toLowerCase(), tx.length, /^[A-Za-z0-9._]{2,30}$/.test(tx), Math.round(q.top)]);
+      }
+      window.webkit.messageHandlers.konvoStore.postMessage({ cmd: "probe", id: 0,
+        productId: "titlescan " + JSON.stringify(top) });
+    } catch (x) {}
   }
 
   function sizeViewport() {
@@ -895,6 +909,7 @@
     track("login_sheet", { act: act, stage: loginStage() });
     if (act === "reset_return") location.assign("/accounts/login/");
     else if (act === "reload") location.reload();
+    else if (act === "accounts") openAccounts();
   }
   function loginSheet(st) {
     // Waits for the body: the strip and footer live inside it, and the
@@ -1048,20 +1063,9 @@
     (document.body || document.documentElement).appendChild(sheet);
     return true;
   }
-  // The moment (Sep 2, Matthew): the person is in (paid, on a trial, or a
-  // friend's days), has read a chat, and is back at the inbox. The day
-  // gate is gone; the once-per-install flag and "never under a wall" stay.
-  function maybeAskReview(days) {
-    try {
-      if (localStorage.konvoReviewAsked) return;
-      if (!localStorage.konvoPaid && !localStorage.konvoDone) return;
-      if (!threadsThisSession) return;
-      if (document.getElementById("im-pay")) return;
-      localStorage.konvoReviewAsked = "1";
-      track("review_asked", {});
-      storekit("review", null, function () {});
-    } catch (e) {}
-  }
+  // Personal build: never asks for a rating. There is no App Store listing
+  // to rate, and development builds show the sheet every time it is asked.
+  function maybeAskReview(days) {}
 
   function enforce() {
     if (!location.hostname.endsWith("instagram.com")) return;
@@ -1087,6 +1091,7 @@
       // The sheet pushes the page down; the key tip measures the logo
       // after that, not before, or it lands on the logo (render, Sep 1).
       loginSheet(ls);
+      loginAccountsButton();
       showKeyTip(ls);
       pollLoginErrors(ls);
     } else if (signedIn()) {
@@ -1113,6 +1118,13 @@
     // keeping the thread view's back-to-inbox arrow.
     var ib = atInbox();
     document.documentElement.classList.toggle("im-inbox", ib);
+    // Your own profile is where Instagram's "New post" is allowed to show.
+    var mine = myHandle();
+    document.documentElement.classList.toggle("im-own-profile",
+      !!mine && location.pathname.toLowerCase() === "/" + mine.toLowerCase() + "/");
+    // Thread flag for the message gestures' CSS; a menu never outlives it.
+    document.documentElement.classList.toggle("im-thread", location.pathname.indexOf("/direct/t/") === 0);
+    if (location.pathname.indexOf("/direct/t/") !== 0) closeMsgMenu();
     // Tell the native side when the route crosses the inbox boundary: the
     // back-swipe keeps an inbox snapshot to reveal under the drag, because
     // Instagram takes ~300ms to render history.back() and the live page
@@ -1182,6 +1194,11 @@
         if (r === "inbox") {
           settle(function () { return true; }, 2000, function (ms) {
             sizeInboxTitle();
+            // A header painted after the settle: look again a few times.
+            [600, 1800, 4000].forEach(function (d) {
+              setTimeout(function () { if (!titleEl || !titleEl.isConnected) { titleSized = false; sizeInboxTitle(); } }, d);
+            });
+            storiesReturn();
             // What a connected user actually finds: 20 of the first 28
             // sign-ins never opened a thread. Thread count and time to
             // a settled inbox are the two numbers that can say why.
@@ -1199,7 +1216,7 @@
               // The handle is also the invite code (Sep 1): kept on every
               // settle so the invite page can build the link.
               var un0 = titleEl && (titleEl.textContent || "").trim();
-              if (un0) localStorage.konvoHandle = un0;
+              if (un0) { localStorage.konvoHandle = un0; rememberHandle(un0); }
               if (idm && !localStorage.konvoIdentified) {
                 // The Instagram id only (Sep 3). The username is the
                 // invite code and stays in localStorage.konvoHandle; it
@@ -1213,8 +1230,19 @@
             if (!trialBar() && !nudgeBlock(days)) maybeAskReview(days);
             // A settled inbox is proof these cookies are the good
             // ones: snapshot them natively so a force-quit cannot
-            // lose the session (see the login rescue above).
-            storekit("cookieSave", null, function () {});
+            // lose the session (see the login rescue above). The same
+            // save files this account for the switcher.
+            storekit("cookieSave", accountMeta(), function () {});
+            refreshAccountMeta();
+            // Unread alerts and the icon badge need permission, which the
+            // skipped paid sequence used to ask for. Asked once, on the
+            // first settled inbox.
+            try {
+              if (!localStorage.konvoNotifyAsked) {
+                localStorage.konvoNotifyAsked = "1";
+                storekit("notify", "", function () {});
+              }
+            } catch (e) {}
             try {
               window.webkit.messageHandlers.konvoStore.postMessage(
                 { cmd: "route", id: 0, productId: r + "-settled" });
@@ -1550,10 +1578,13 @@
     // bounced through "/" by Instagram itself, on device. Web posting cannot
     // work without exempting home, and home is where every 07-29 leak came
     // from. Posting lives in the real Instagram app.
-    '[role="link"]:has(svg[aria-label="New post"])',
-    'div[role="button"]:has(svg[aria-label="New post"])',
-    'a:has(svg[aria-label="New post"])',
-    'div[role="button"]:has(svg[aria-label="Create"])'
+    // Personal build (Sep 29): regular posts are back, from your OWN profile
+    // only (html.im-own-profile), through Instagram's own create flow. Story
+    // creation is still unreachable on the web, as found above.
+    'html:not(.im-own-profile) [role="link"]:has(svg[aria-label="New post"])',
+    'html:not(.im-own-profile) div[role="button"]:has(svg[aria-label="New post"])',
+    'html:not(.im-own-profile) a:has(svg[aria-label="New post"])',
+    'html:not(.im-own-profile) div[role="button"]:has(svg[aria-label="Create"])'
   ];
   // The Notifications heart stays on both platforms. This flip-flopped:
   // shipped on desktop 2026-07-30 (build 25), reverted the same afternoon
@@ -1649,7 +1680,10 @@
     // ponytail: a text-shaped guess at the header; corrections ride the
     // cage-patch, and the fallback is always a real destination.
     function findMe() {
-      try { if (localStorage.konvoMe) return localStorage.konvoMe; } catch (e) {}
+      // Per account (personal build): one cached name for every account
+      // sent the profile button to the first account after a switch.
+      var known = myHandle();
+      if (known) return known;
       // Instagram's mobile inbox header is not a <header>, so go by
       // position instead of tag: the account switcher is the only
       // username-shaped leaf in the top strip of the page. Runs on tap,
@@ -1662,7 +1696,7 @@
         if (!/^[A-Za-z0-9._]{2,30}$/.test(t)) continue;
         var r = el.getBoundingClientRect();
         if (r.width === 0 || r.top < 0 || r.top > 130) continue;
-        try { localStorage.konvoMe = t; } catch (e) {}
+        rememberHandle(t);
         return t;
       }
       return "";
@@ -1676,7 +1710,20 @@
       " stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>" +
       "<path d='M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2'/>" +
       "<circle cx='12' cy='7' r='4'/></svg>";
+    // Holding it opens the account switcher, like holding the profile tab
+    // in Instagram's app; a tap still goes to the profile.
+    var meHold = null, meHeld = false;
+    me.addEventListener("touchstart", function () {
+      meHeld = false;
+      clearTimeout(meHold);
+      meHold = setTimeout(function () { meHeld = true; feel(); openAccounts(); }, 450);
+    }, { passive: true });
+    ["touchmove", "touchend", "touchcancel"].forEach(function (t) {
+      me.addEventListener(t, function () { clearTimeout(meHold); }, { passive: true });
+    });
+    me.addEventListener("contextmenu", function (e) { e.preventDefault(); });
     me.addEventListener("click", function (e) {
+      if (meHeld) { meHeld = false; e.preventDefault(); return; }
       var u = findMe();
       me.href = u ? "/" + u + "/" : "/accounts/edit/";
       spaGo(me.href, e);
@@ -1908,15 +1955,12 @@
           localStorage.getItem("konvoPaid"));
       } catch (e) { return false; }
     }
+    // Personal build: always unlocked, so the welcome sequence and the
+    // wall never mount. KonvoStore.entitled() answers yes as well, which
+    // covers the bundled onboarding page. The lock button's Screen Time
+    // setup (setupOnly) still works.
     function cached() {
-      try {
-        if (localStorage.getItem("konvoPaid")) return true;
-        // Granted by a beta build and NEVER touched by the entitlement
-        // sync below, which legitimately reports "not entitled" and would
-        // otherwise replay the whole paywall sequence on every launch.
-        return !!(window.__konvoBeta && !window.__konvoNoFree &&
-          localStorage.getItem("konvoBetaFree"));
-      } catch (e) { return false; }
+      return true;
     }
     function grantBeta() {
       try { localStorage.setItem("konvoBetaFree", "1"); } catch (e) {}
@@ -3569,6 +3613,875 @@
     // navigation after login, which fires no event this script can hook.
     setInterval(ensure, 800);
     ensure();
+  })();
+
+  // ── Accounts (personal build) ─────────────────────────────────────────
+  // Several Instagram accounts on one phone, switched like the native app:
+  // tap your username at the top of the inbox. Each account is a cookie
+  // jar KonvoStore keeps natively (accountCommand); this side only draws
+  // the sheet and says which one. Phone only: the Mac has no jar store.
+  var acctPhone = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  // The signed-in account's username, remembered per Instagram id so a
+  // switch never leaves the previous account's name behind.
+  function meKey() {
+    return "konvoMe:" + ((document.cookie.match(/(?:^|; )ds_user_id=(\d+)/) || [])[1] || "");
+  }
+  function myHandle() {
+    try { return localStorage.getItem(meKey()) || ""; } catch (e) { return ""; }
+  }
+  function rememberHandle(u) {
+    if (!/^[A-Za-z0-9._]{1,30}$/.test(u || "")) return;
+    try { localStorage.setItem(meKey(), u); } catch (e) {}
+  }
+  function acctEsc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  // What the page knows about the signed-in account, for the native save.
+  function accountMeta() {
+    var un = titleEl && titleEl.isConnected ? (titleEl.textContent || "").trim() : "";
+    return JSON.stringify({ username: /^[A-Za-z0-9._]{1,30}$/.test(un) ? un : "" });
+  }
+  // The avatar and the canonical username, once per account per session.
+  // Instagram's own endpoint with the headers its web client sends.
+  function refreshAccountMeta() {
+    var uid = (document.cookie.match(/(?:^|; )ds_user_id=(\d+)/) || [])[1];
+    if (!acctPhone || !uid || !window.fetch) return;
+    try {
+      if (sessionStorage["konvoAcctMeta" + uid]) return;
+      sessionStorage["konvoAcctMeta" + uid] = "1";
+    } catch (e) { return; }
+    var csrf = (document.cookie.match(/(?:^|; )csrftoken=([^;]+)/) || [])[1] || "";
+    fetch("/api/v1/accounts/current_user/?edit=true", { credentials: "include", headers: {
+      "X-IG-App-ID": "936619743392459", "X-ASBD-ID": "129477", "X-IG-WWW-Claim": "0",
+      "X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest", "Accept": "*/*" } })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var u = j && j.user;
+        if (!u) return;
+        // Switched while this was in flight: the answer belongs to the
+        // account that asked, not the one now live.
+        if ((document.cookie.match(/(?:^|; )ds_user_id=(\d+)/) || [])[1] !== uid) return;
+        var pic = /^https:\/\/[^\/]+\.(cdninstagram\.com|fbcdn\.net)\//.test(u.profile_pic_url || "")
+          ? u.profile_pic_url : "";
+        var un = /^[A-Za-z0-9._]{1,30}$/.test(u.username || "") ? u.username : "";
+        rememberHandle(un);
+        storekit("cookieSave", JSON.stringify({ username: un, pic: pic }), function () {});
+      })
+      .catch(function () {});
+  }
+
+  var acctCss = false;
+  function acctStyle() {
+    if (acctCss) return;
+    acctCss = true;
+    var s = document.createElement("style");
+    s.textContent =
+      "#im-acct-sheet{position:fixed;inset:0;z-index:2147483647;display:flex;align-items:flex-end;" +
+      "background:rgba(0,0,0,.45);font-family:-apple-system,system-ui,sans-serif;-webkit-user-select:none}" +
+      "#im-acct-card{width:100%;box-sizing:border-box;max-height:80vh;overflow-y:auto;background:#fff;" +
+      "color:#1c1c1e;border-radius:20px 20px 0 0;padding:8px 0 30px;transition:opacity .2s}" +
+      "#im-acct-card.ima-busy{opacity:.5;pointer-events:none}" +
+      "#im-acct-card .ima-grab{width:36px;height:5px;border-radius:3px;background:#c7c7cc;margin:0 auto 10px}" +
+      "#im-acct-card .ima-row{display:flex;align-items:center;gap:12px;width:100%;box-sizing:border-box;" +
+      "padding:10px 20px;border:0;background:none;color:inherit;font:inherit;text-align:left}" +
+      "#im-acct-card .ima-av{flex:none;width:44px;height:44px;border-radius:50%;overflow:hidden;" +
+      "background:#e5e5ea;color:#6b6b70;display:flex;align-items:center;justify-content:center;" +
+      "font-size:18px;font-weight:600;box-sizing:border-box}" +
+      "#im-acct-card .ima-av{position:relative}" +
+      "#im-acct-card .ima-av img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}" +
+      "#im-acct-card .ima-name{flex:1;min-width:0;font-size:16px;font-weight:600;" +
+      "overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      "#im-acct-card .ima-check{flex:none;width:22px;height:22px;border-radius:50%;background:#0a84ff;" +
+      "color:#fff;display:flex;align-items:center;justify-content:center}" +
+      "#im-acct-card .ima-rm{flex:none;border:0;background:none;color:#8e8e93;" +
+      "font:500 14px -apple-system,system-ui,sans-serif;padding:8px 0 8px 8px}" +
+      "#im-acct-card .ima-sure{color:#ff3b30}" +
+      "#im-acct-card .ima-add .ima-av{background:none;border:1.5px solid #c7c7cc;color:inherit;" +
+      "font-size:26px;font-weight:300}" +
+      "#im-acct-card .ima-out{display:block;width:100%;border:0;background:none;color:#ff3b30;" +
+      "font:500 15px -apple-system,system-ui,sans-serif;padding:14px 20px 4px;text-align:left}" +
+      "@media (prefers-color-scheme: dark){" +
+      "#im-acct-card{background:#1c1c1e;color:#f5f5f7}" +
+      "#im-acct-card .ima-av{background:#3a3a3c;color:#aeaeb2}" +
+      "#im-acct-card .ima-grab{background:#48484a}" +
+      "#im-acct-card .ima-add .ima-av{border-color:#48484a}}";
+    (document.head || document.documentElement).appendChild(s);
+  }
+  var CHECK = "<svg width='13' height='13' viewBox='0 0 24 24' fill='none' stroke='currentColor'" +
+    " stroke-width='3.5' stroke-linecap='round' stroke-linejoin='round'><path d='M5 12.5l4.5 4.5L19 7.5'/></svg>";
+  // The initial sits under the photo, so a picture that fails to load (the
+  // CDN link expired) leaves the letter. The error handler is attached in
+  // drawAccounts: Instagram's CSP drops inline ones.
+  function acctAvatar(a) {
+    var name = a.username || "";
+    return "<span class='ima-av'>" + acctEsc((name.charAt(0) || "?").toUpperCase()) +
+      (a.pic ? "<img src='" + acctEsc(a.pic) + "' alt=''>" : "") + "</span>";
+  }
+  function acctLabel(a) { return a.username || T("Instagram account"); }
+  function closeAccounts() {
+    var el = document.getElementById("im-acct-sheet");
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+  }
+  function drawAccounts(res) {
+    var list = (res && res.accounts) || [];
+    var cur = (res && res.current) || "";
+    var signedOut = !cur;
+    var rows = "", curAcct = null;
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i];
+      if (a.id === cur) {
+        curAcct = a;
+        rows = "<div class='ima-row'>" + acctAvatar(a) + "<span class='ima-name'>" +
+          acctEsc(acctLabel(a)) + "</span><span class='ima-check'>" + CHECK + "</span></div>" + rows;
+      } else {
+        rows += "<div class='ima-row' role='button' data-sw='" + acctEsc(a.id) + "'>" + acctAvatar(a) +
+          "<span class='ima-name'>" + acctEsc(acctLabel(a)) + "</span>" +
+          "<button class='ima-rm' data-rm='" + acctEsc(a.id) + "'>" + T("Remove") + "</button></div>";
+      }
+    }
+    // Signed out, the login page behind the sheet already IS "add account".
+    if (!signedOut) {
+      rows += "<button class='ima-row ima-add' data-act='add'><span class='ima-av'>+</span>" +
+        "<span class='ima-name'>" + T("Add account") + "</span></button>";
+    }
+    if (curAcct) {
+      rows += "<button class='ima-out' data-rm='" + acctEsc(cur) + "'>" +
+        T("Log out of {name}", { name: acctEsc(acctLabel(curAcct)) }) + "</button>";
+    }
+    var sheet = document.getElementById("im-acct-sheet");
+    // Signed out with nothing left to go back to: no sheet, and no Cancel.
+    if (signedOut && !list.length) {
+      closeAccounts();
+      loginAccts = [];
+      var back = document.querySelector("#im-sheet [data-act='accounts']");
+      if (back && back.parentNode) back.parentNode.removeChild(back);
+      return;
+    }
+    if (!sheet) {
+      sheet = document.createElement("div");
+      sheet.id = "im-acct-sheet";
+      sheet.addEventListener("click", onAccountTap);
+      (document.body || document.documentElement).appendChild(sheet);
+    }
+    sheet.innerHTML = "<div id='im-acct-card'><div class='ima-grab'></div>" + rows + "</div>";
+    var imgs = sheet.querySelectorAll(".ima-av img");
+    for (var j = 0; j < imgs.length; j++) {
+      imgs[j].addEventListener("error", function () { this.remove(); });
+    }
+  }
+  function onAccountTap(e) {
+    var sheet = document.getElementById("im-acct-sheet");
+    if (!sheet) return;
+    if (e.target === sheet) { closeAccounts(); return; }
+    var card = document.getElementById("im-acct-card");
+    var rm = e.target.closest("[data-rm]");
+    if (rm) {
+      // Two taps: the first arms it, the second removes. confirm() has no
+      // panel in this webview.
+      if (!rm.classList.contains("ima-sure")) {
+        rm.classList.add("ima-sure");
+        rm.textContent = rm.classList.contains("ima-out") ? T("Tap again to log out") : T("Remove?");
+        return;
+      }
+      card.classList.add("ima-busy");
+      storekit("accountRemove", rm.getAttribute("data-rm"), function (res) {
+        // Removing the live account navigates natively; anything else
+        // redraws the list in place.
+        if (res && res.ok && !res.moved) drawAccounts(res);
+        else if (!res || !res.ok) card.classList.remove("ima-busy");
+      });
+      return;
+    }
+    var sw = e.target.closest("[data-sw]");
+    if (sw) {
+      card.classList.add("ima-busy");
+      storekit("accountSwitch", sw.getAttribute("data-sw"), function (res) {
+        if (!res || !res.ok) card.classList.remove("ima-busy");
+      });
+      return;
+    }
+    if (e.target.closest("[data-act='add']")) {
+      card.classList.add("ima-busy");
+      storekit("accountAdd", null, function (res) {
+        if (!res || !res.ok) card.classList.remove("ima-busy");
+      });
+    }
+  }
+  function openAccounts() {
+    if (!acctPhone || document.getElementById("im-acct-sheet")) return;
+    acctStyle();
+    // File the live session first, so the account on screen is in the
+    // list even before its first settled inbox.
+    var go = function () { storekit("accounts", null, function (res) { if (res) drawAccounts(res); }); };
+    if (signedIn()) storekit("cookieSave", accountMeta(), go); else go();
+  }
+  // The login page with accounts saved (mid "Add account", or signed out
+  // of one): the sign-in sheet's empty left slot becomes the way back.
+  var loginAcctAsked = false, loginAccts = null;
+  function loginAccountsButton() {
+    var strip = document.getElementById("im-sheet");
+    if (!acctPhone || !strip) return;
+    if (!loginAcctAsked) {
+      loginAcctAsked = true;
+      storekit("accounts", null, function (res) {
+        loginAccts = (res && res.accounts) || [];
+        loginAccountsButton();
+      });
+      return;
+    }
+    if (!loginAccts || !loginAccts.length || strip.querySelector("[data-act='accounts']")) return;
+    var slot = strip.querySelector(".ims-bar > span");
+    if (slot) slot.innerHTML = "<button data-act='accounts' " +
+      "style='font-size:17px;text-align:left;padding-left:4px'>" + T("Cancel") + "</button>";
+  }
+  // The inbox title is your username with a chevron, as in the native
+  // app; tapping it opens the switcher instead of Instagram's own menu.
+  // Instagram acts on the press itself (pointer and touch events), not on
+  // the click that follows, so waiting for the click let its "log in to
+  // another account" dialog through (simulator, Sep 29). Every event of
+  // the tap is captured on the document before Instagram's root sees it;
+  // the lift opens the sheet. The box reaches right for the chevron.
+  // TEMPORARY PROBE (remove before shipping): why the title tap misses
+  // on the real page. Positions and element kinds only.
+  document.addEventListener("touchstart", function (e) {
+    if (!acctPhone || !atInbox() || !e.touches || e.touches[0].clientY > 160) return;
+    var t = e.target, r = titleEl && titleEl.getBoundingClientRect();
+    var chain = [];
+    for (var p = t; p && p !== document.body && chain.length < 6; p = p.parentElement) {
+      chain.push(p.tagName.toLowerCase() + (p.getAttribute("role") ? "[" + p.getAttribute("role") + "]" : "") +
+        (p === titleEl ? "*TITLE*" : ""));
+    }
+    try {
+      window.webkit.messageHandlers.konvoStore.postMessage({ cmd: "probe", id: 0, productId: "titletap " + JSON.stringify({
+        has: !!titleEl, conn: !!(titleEl && titleEl.isConnected), sized: titleSized,
+        tag: titleEl ? titleEl.tagName.toLowerCase() : "", len: titleEl ? (titleEl.textContent || "").length : 0,
+        rect: r ? [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)] : null,
+        pt: [Math.round(e.touches[0].clientX), Math.round(e.touches[0].clientY)],
+        chain: chain, hit: onTitle(e) }) });
+    } catch (x) {}
+  }, { capture: true, passive: true });
+  function onTitle(e) {
+    if (!acctPhone || !atInbox()) return false;
+    if (document.getElementById("im-pay") || document.getElementById("im-acct-sheet")) return false;
+    var p = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]) || e;
+    // The settle-time scan can run before Instagram paints its header and
+    // then never find the title (simulator probe, Sep 29: no title, the tap
+    // went to Instagram). A tap in the top strip looks again, so the first
+    // tap on the name always knows where it is. Only the top strip pays.
+    if ((!titleEl || !titleEl.isConnected) && p.clientY < 160) { titleSized = false; sizeInboxTitle(); }
+    if (!titleEl || !titleEl.isConnected) return false;
+    var r = titleEl.getBoundingClientRect();
+    return titleEl.contains(e.target) ||
+      (p.clientX >= r.left - 8 && p.clientX <= r.right + 36 &&
+       p.clientY >= r.top - 12 && p.clientY <= r.bottom + 12);
+  }
+  ["touchstart", "pointerdown", "mousedown", "pointerup", "mouseup"].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (!onTitle(e)) return;
+      e.stopPropagation();
+      if (type !== "touchstart" && e.cancelable) e.preventDefault();
+    }, { capture: true, passive: false });
+  });
+  ["touchend", "click"].forEach(function (type) {
+    document.addEventListener(type, function (e) {
+      if (!onTitle(e)) return;
+      e.stopPropagation();
+      if (e.cancelable) e.preventDefault();
+      openAccounts();
+    }, { capture: true, passive: false });
+  });
+
+  // ── Stories page (personal build) ─────────────────────────────────────
+  // Everyone with a story up, the way the top of Instagram's home feed
+  // lists them, on a page of Konvo's own: home itself stays caged. The
+  // list is Instagram's stories tray, fetched with the same headers its
+  // web client sends; a tap opens Instagram's own story viewer, which
+  // walks from person to person like the app and exits to "/", where the
+  // cage bounces back here. Reels, the feed and Explore stay caged.
+  var STORIES_BACK = "konvoStoriesBack";
+  function igApi(path) {
+    var csrf = (document.cookie.match(/(?:^|; )csrftoken=([^;]+)/) || [])[1] || "";
+    return fetch(path, { credentials: "include", headers: {
+      "X-IG-App-ID": "936619743392459", "X-ASBD-ID": "129477", "X-IG-WWW-Claim": "0",
+      "X-CSRFToken": csrf, "X-Requested-With": "XMLHttpRequest", "Accept": "*/*" } })
+      .then(function (r) { if (!r.ok) throw new Error("http " + r.status); return r.json(); });
+  }
+  function storyTray(json) {
+    var out = [], seen = {};
+    var tray = (json && json.tray) || [];
+    for (var i = 0; i < tray.length; i++) {
+      var t = tray[i], u = t && t.user;
+      if (!u || !/^[A-Za-z0-9._]{1,30}$/.test(u.username || "") || seen[u.username]) continue;
+      seen[u.username] = 1;
+      out.push({
+        username: u.username,
+        pic: /^https:\/\/[^\/]+\.(cdninstagram\.com|fbcdn\.net)\//.test(u.profile_pic_url || "") ? u.profile_pic_url : "",
+        fresh: !t.seen || (t.latest_reel_media && t.seen < t.latest_reel_media),
+        close: !!t.has_besties_media
+      });
+    }
+    // Unwatched first, each group in Instagram's own order.
+    return out.filter(function (s) { return s.fresh; }).concat(out.filter(function (s) { return !s.fresh; }));
+  }
+  var storiesCss = false;
+  function storiesStyle() {
+    if (storiesCss) return;
+    storiesCss = true;
+    var s = document.createElement("style");
+    s.textContent =
+      "#im-stories{display:none;position:fixed;right:16px;bottom:136px;width:44px;height:44px;border-radius:50%;" +
+      "background:rgba(38,38,38,.92);color:#f5f5f7;z-index:2147483000;align-items:center;justify-content:center;" +
+      "border:0;padding:0;box-shadow:0 2px 10px rgba(0,0,0,.4)}" +
+      "html.im-inbox #im-stories{display:flex}" +
+      "body:has(#im-stories-page) #im-stories{display:none !important}" +
+      "#im-stories-page{position:fixed;inset:0;z-index:2147483300;background:#fff;color:#1c1c1e;" +
+      "font-family:-apple-system,system-ui,sans-serif;display:flex;flex-direction:column;" +
+      "animation:ims-in .28s cubic-bezier(.32,.72,0,1)}" +
+      "@keyframes ims-in{from{transform:translateY(100%)}}" +
+      "#im-stories-page .ims-head{display:flex;align-items:center;justify-content:space-between;" +
+      "padding:12px 16px 8px;flex:none}" +
+      "#im-stories-page h2{margin:0;font-size:24px;font-weight:700;letter-spacing:-.02em}" +
+      "#im-stories-page .ims-x{border:0;background:rgba(120,120,128,.14);color:inherit;width:32px;height:32px;" +
+      "border-radius:50%;font-size:18px;line-height:32px;padding:0}" +
+      "#im-stories-page .ims-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:8px 10px 40px}" +
+      "#im-stories-page .ims-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:18px 6px}" +
+      "#im-stories-page .ims-one{border:0;background:none;color:inherit;padding:0;display:flex;flex-direction:column;" +
+      "align-items:center;gap:6px;font:500 12px -apple-system,system-ui,sans-serif;min-width:0}" +
+      "#im-stories-page .ims-ring{width:72px;height:72px;border-radius:50%;padding:3px;box-sizing:border-box;" +
+      "background:#dbdbdb}" +
+      "#im-stories-page .ims-one.fresh .ims-ring{background:linear-gradient(45deg,#feda75,#fa7e1e,#d62976,#962fbf,#4f5bd5)}" +
+      "#im-stories-page .ims-one.close.fresh .ims-ring{background:#1fb141}" +
+      "#im-stories-page .ims-pic{width:100%;height:100%;border-radius:50%;border:3px solid #fff;box-sizing:border-box;" +
+      "background:#e5e5ea center/cover no-repeat;display:flex;align-items:center;justify-content:center;" +
+      "font-size:24px;font-weight:600;color:#8e8e93}" +
+      "#im-stories-page .ims-name{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}" +
+      "#im-stories-page .ims-one:not(.fresh) .ims-name{color:#8e8e93}" +
+      "#im-stories-page .ims-note{text-align:center;color:#8e8e93;font-size:15px;line-height:1.4;padding:60px 24px}" +
+      "#im-stories-page .ims-retry{margin-top:14px;border:0;border-radius:999px;background:#0a84ff;color:#fff;" +
+      "font:600 15px -apple-system,system-ui,sans-serif;padding:10px 20px}" +
+      "@media (prefers-color-scheme: dark){" +
+      "#im-stories-page{background:#000;color:#f5f5f7}" +
+      "#im-stories-page .ims-ring{background:#3a3a3c}" +
+      "#im-stories-page .ims-pic{border-color:#000;background-color:#1c1c1e}}";
+    (document.head || document.documentElement).appendChild(s);
+  }
+  function closeStories() {
+    var p = document.getElementById("im-stories-page");
+    if (p && p.parentNode) p.parentNode.removeChild(p);
+  }
+  function drawStories(page, list) {
+    var body = page.querySelector(".ims-body");
+    if (!list.length) {
+      body.innerHTML = "<div class='ims-note'>" + T("No new stories right now.") + "</div>";
+      return;
+    }
+    var html = "";
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i];
+      html += "<button class='ims-one" + (s.fresh ? " fresh" : "") + (s.close ? " close" : "") +
+        "' data-story='" + acctEsc(s.username) + "'><span class='ims-ring'><span class='ims-pic'" +
+        (s.pic ? " style=\"background-image:url('" + acctEsc(s.pic) + "')\">" : ">" +
+          acctEsc(s.username.charAt(0).toUpperCase())) +
+        "</span></span><span class='ims-name'>" + acctEsc(s.username) + "</span></button>";
+    }
+    body.innerHTML = "<div class='ims-grid'>" + html + "</div>";
+  }
+  function loadStories(page) {
+    page.querySelector(".ims-body").innerHTML = "<div class='ims-note'>" + T("Loading stories") + "</div>";
+    if (!window.fetch) return;
+    igApi("/api/v1/feed/reels_tray/").then(function (j) {
+      if (page.isConnected) drawStories(page, storyTray(j));
+    }).catch(function () {
+      if (!page.isConnected) return;
+      page.querySelector(".ims-body").innerHTML = "<div class='ims-note'>" +
+        T("Couldn't load stories.") + "<br><button class='ims-retry' data-act='retry'>" +
+        T("Try again") + "</button></div>";
+    });
+  }
+  function openStories() {
+    if (!acctPhone || document.getElementById("im-stories-page")) return;
+    storiesStyle();
+    var page = document.createElement("div");
+    page.id = "im-stories-page";
+    page.innerHTML = "<div class='ims-head'><h2>" + T("Stories") + "</h2>" +
+      "<button class='ims-x' data-act='close' aria-label='" + T("Close") + "'>✕</button></div>" +
+      "<div class='ims-body'></div>";
+    page.addEventListener("click", function (e) {
+      var one = e.target.closest("[data-story]");
+      var act = e.target.closest("[data-act]");
+      if (one) {
+        var u = one.getAttribute("data-story");
+        if (!/^[A-Za-z0-9._]{1,30}$/.test(u)) return;
+        try { sessionStorage[STORIES_BACK] = String(Date.now()); } catch (x) {}
+        location.assign("/stories/" + u + "/");
+      } else if (act && act.getAttribute("data-act") === "retry") {
+        loadStories(page);
+      } else if (act && act.getAttribute("data-act") === "close") {
+        closeStories();
+      }
+    });
+    (document.body || document.documentElement).appendChild(page);
+    loadStories(page);
+  }
+  // The entry: a round button above the profile one, same family.
+  if (acctPhone) {
+    storiesStyle();
+    var storiesBtn = document.createElement("button");
+    storiesBtn.id = "im-stories";
+    storiesBtn.setAttribute("aria-label", "Stories");
+    storiesBtn.innerHTML =
+      "<svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' " +
+      "stroke-linecap='round'><circle cx='12' cy='12' r='9.5' stroke-dasharray='3.2 2.6'/>" +
+      "<circle cx='12' cy='12' r='5'/></svg>";
+    storiesBtn.addEventListener("click", function (e) { e.preventDefault(); openStories(); });
+    (document.body || document.documentElement).appendChild(storiesBtn);
+  }
+  // Back from the viewer (it exits through "/", which the cage sends to
+  // the inbox): the stories page comes back, like closing a story in the app.
+  function storiesReturn() {
+    var at = 0;
+    try { at = parseInt(sessionStorage[STORIES_BACK], 10) || 0; sessionStorage.removeItem(STORIES_BACK); } catch (e) {}
+    if (at && Date.now() - at < 30 * 60000) openStories();
+  }
+  // Instagram slips ads between friends' stories; skip past them. A leaf
+  // reading exactly "Sponsored" marks one; the viewer's own Next moves on.
+  var adSkippedAt = 0;
+  if (acctPhone) setInterval(function () {
+    if (location.pathname.indexOf("/stories/") !== 0 || Date.now() - adSkippedAt < 900) return;
+    var els = document.querySelectorAll("span,div");
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el.childElementCount || (el.textContent || "").trim() !== "Sponsored") continue;
+      if (!el.getClientRects().length) continue;
+      var next = document.querySelector("[aria-label='Next'],[aria-label='Next story']");
+      if (next) { adSkippedAt = Date.now(); next.click(); }
+      return;
+    }
+  }, 400);
+
+  // ── Pull to refresh (inbox) ───────────────────────────────────────────
+  // Instagram scrolls the inbox inside its own box, not the page, so the
+  // native refresh control never engages (simulator, Sep 29). This tracks
+  // a downward drag that starts with that box at its top, shows a spinner
+  // pill, and reloads past the threshold.
+  var PULL_AT = 72, pull = null;
+  function scroller(el) {
+    for (var p = el; p && p !== document.documentElement; p = p.parentElement) {
+      var oy = getComputedStyle(p).overflowY;
+      if ((oy === "auto" || oy === "scroll") && p.scrollHeight > p.clientHeight) return p;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function pullPill() {
+    var el = document.getElementById("im-pull");
+    if (el) return el;
+    var st = document.createElement("style");
+    st.textContent =
+      "#im-pull{position:fixed;top:10px;left:50%;width:36px;height:36px;margin-left:-18px;border-radius:50%;" +
+      "background:#fff;box-shadow:0 2px 10px rgba(0,0,0,.18);z-index:2147483500;display:flex;" +
+      "align-items:center;justify-content:center;pointer-events:none;opacity:0;color:#8e8e93}" +
+      "#im-pull.go svg{animation:imp-spin .8s linear infinite}" +
+      "@keyframes imp-spin{to{transform:rotate(360deg)}}" +
+      "@media (prefers-color-scheme: dark){#im-pull{background:#2c2c2e;color:#aeaeb2}}";
+    (document.head || document.documentElement).appendChild(st);
+    el = document.createElement("div");
+    el.id = "im-pull";
+    el.innerHTML = "<svg width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='currentColor' " +
+      "stroke-width='2.5' stroke-linecap='round'><path d='M21 12a9 9 0 1 1-3-6.7'/><path d='M21 4v5h-5'/></svg>";
+    (document.body || document.documentElement).appendChild(el);
+    return el;
+  }
+  document.addEventListener("touchstart", function (e) {
+    pull = null;
+    if (!acctPhone || !atInbox() || !e.touches || e.touches.length !== 1) return;
+    if (e.target.closest && e.target.closest("#im-acct-sheet,#im-stories-page,#im-stories,#im-me,#im-heart")) return;
+    var sc = scroller(e.target);
+    if (sc.scrollTop > 0) return;
+    pull = { sc: sc, y: e.touches[0].clientY, x: e.touches[0].clientX, d: 0, armed: false };
+  }, { passive: true, capture: true });
+  document.addEventListener("touchmove", function (e) {
+    if (!pull) return;
+    var dy = e.touches[0].clientY - pull.y, dx = e.touches[0].clientX - pull.x;
+    if (pull.sc.scrollTop > 0 || dy <= 0 || Math.abs(dx) > dy) { if (!pull.d) pull = null; return; }
+    pull.d = Math.min(dy * 0.5, 110);
+    var el = pullPill(), p = Math.min(pull.d / PULL_AT, 1);
+    el.style.opacity = String(p);
+    el.style.transform = "translateY(" + (pull.d * 0.6) + "px) rotate(" + (p * 270) + "deg)";
+    if (pull.d >= PULL_AT && !pull.armed) { pull.armed = true; feel(); }
+    if (pull.d < PULL_AT) pull.armed = false;
+  }, { passive: true, capture: true });
+  document.addEventListener("touchend", function () {
+    if (!pull) return;
+    var go = pull.armed;
+    pull = null;
+    var el = document.getElementById("im-pull");
+    if (!el) return;
+    if (!go) { el.style.opacity = "0"; el.style.transform = ""; return; }
+    el.classList.add("go");
+    el.style.transform = "translateY(" + (PULL_AT * 0.6) + "px)";
+    setTimeout(function () { location.reload(); }, 350);
+  }, { passive: true, capture: true });
+
+  // ── Message gestures (personal build) ─────────────────────────────────
+  // Hold a message for a menu, swipe it right to reply, double-tap it to
+  // like (that one is Instagram's own; this only adds the tap you feel).
+  // Every action presses Instagram's own button for that message: each
+  // message row carries a hidden "Message actions" bar with React, Reply
+  // and "See more options" (probed in the simulator's live DOM, Sep 28).
+  // Nothing is sent any other way. Phone only.
+  var probeWatch = function () {};
+  var QUICK = ["❤️", "😂", "😮", "😢", "😡", "👍"];
+  function inThread() { return location.pathname.indexOf("/direct/t/") === 0; }
+  var BAR = '[role="group"][aria-label="Message actions"]';
+  // The row is the unlabeled role=group that holds exactly one action bar.
+  function msgRow(el) {
+    for (var p = el; p && p.getAttribute && p !== document.body; p = p.parentElement) {
+      if (p.getAttribute("role") === "group" && !p.getAttribute("aria-label") &&
+          p.querySelectorAll(BAR).length === 1) return p;
+    }
+    return null;
+  }
+  function msgButton(row, prefix) {
+    var bar = row && row.querySelector(BAR);
+    var bs = bar ? bar.querySelectorAll('[role="button"][aria-label]') : [];
+    for (var i = 0; i < bs.length; i++) {
+      if (bs[i].getAttribute("aria-label").indexOf(prefix) === 0) return bs[i];
+    }
+    return null;
+  }
+  function msgBubble(row) { return row.querySelector('[aria-label="Double tap to like"]'); }
+  function msgText(row) {
+    var b = msgBubble(row);
+    return b ? (b.innerText || b.textContent || "").trim() : "";
+  }
+  function feel() {
+    try {
+      window.webkit.messageHandlers.konvoStore.postMessage({ cmd: "haptic", id: 0, productId: "" });
+    } catch (e) {}
+  }
+  var msgCss = false;
+  function msgStyle() {
+    if (msgCss) return;
+    msgCss = true;
+    var ARROW = "data:image/svg+xml;utf8," + encodeURIComponent(
+      "<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' " +
+      "stroke='#8e8e93' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'>" +
+      "<path d='M9 14 4 9l5-5'/><path d='M4 9h10.5a5.5 5.5 0 0 1 0 11H11'/></svg>");
+    var s = document.createElement("style");
+    s.textContent =
+      // A press is the menu's, not the text selection's; the composer
+      // keeps normal selection. pan-y leaves sideways drags to the swipe.
+      "html.im-thread [role='group']{-webkit-user-select:none;-webkit-touch-callout:none;touch-action:pan-y}" +
+      "html.im-thread [role='textbox'],html.im-thread [role='textbox'] *{-webkit-user-select:text}" +
+      ".im-pressed{transition:transform .18s ease;transform:scale(1.04)}" +
+      "#im-msg-menu{position:fixed;inset:0;z-index:2147483600;display:flex;align-items:flex-end;" +
+      "background:rgba(0,0,0,.35);font-family:-apple-system,system-ui,sans-serif;-webkit-user-select:none;" +
+      "animation:imm-fade .18s ease}" +
+      "#im-msg-card{width:100%;box-sizing:border-box;background:#fff;color:#1c1c1e;" +
+      "border-radius:20px 20px 0 0;padding:8px 16px 30px;animation:imm-rise .26s cubic-bezier(.32,.72,0,1)}" +
+      "@keyframes imm-fade{from{background:rgba(0,0,0,0)}}" +
+      "@keyframes imm-rise{from{transform:translateY(100%)}}" +
+      "#im-msg-card .imm-grab{width:36px;height:5px;border-radius:3px;background:#c7c7cc;margin:0 auto 10px}" +
+      "#im-msg-card .imm-quote{font-size:14px;line-height:1.35;color:#8e8e93;padding:2px 4px 12px;" +
+      "display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}" +
+      "#im-msg-card .imm-react{display:flex;justify-content:space-between;align-items:center;" +
+      "background:rgba(120,120,128,.12);border-radius:30px;padding:4px 6px;margin-bottom:12px}" +
+      "#im-msg-card .imm-react button{border:0;background:none;font-size:29px;line-height:1;padding:6px;" +
+      "transition:transform .12s ease}" +
+      "#im-msg-card .imm-react button:active{transform:scale(1.3)}" +
+      "#im-msg-card .imm-react .imm-plus{font-size:26px;font-weight:300;color:#8e8e93;width:42px}" +
+      "#im-msg-card .imm-list{background:rgba(120,120,128,.12);border-radius:14px;overflow:hidden}" +
+      "#im-msg-card .imm-list button{display:flex;align-items:center;justify-content:space-between;width:100%;" +
+      "border:0;background:none;color:inherit;font:400 17px -apple-system,system-ui,sans-serif;" +
+      "padding:14px 16px;text-align:left}" +
+      "#im-msg-card .imm-list button+button{border-top:.5px solid rgba(60,60,67,.29)}" +
+      "#im-msg-toast{position:fixed;left:50%;bottom:120px;transform:translateX(-50%);z-index:2147483601;" +
+      "background:rgba(28,28,30,.9);color:#fff;font:600 14px -apple-system,system-ui,sans-serif;" +
+      "padding:9px 16px;border-radius:18px;pointer-events:none}" +
+      // Swipe to reply: the row slides with the finger (the translate
+      // property composes with any transform Instagram already set) and
+      // an arrow fades in from its left edge.
+      ".im-swipe{translate:var(--imx,0px) 0}" +
+      ".im-swipe::before{content:'';position:absolute;left:-38px;top:50%;width:30px;height:30px;margin-top:-15px;" +
+      "border-radius:50%;background:rgba(120,120,128,.16) url(\"" + ARROW + "\") center/17px no-repeat;" +
+      "opacity:var(--imo,0);transform:scale(var(--ims,.6))}" +
+      ".im-swipe-back{transition:translate .22s cubic-bezier(.32,.72,0,1)}" +
+      "@media (prefers-color-scheme: dark){" +
+      "#im-msg-card{background:#1c1c1e;color:#f5f5f7}" +
+      "#im-msg-card .imm-grab{background:#48484a}" +
+      "#im-msg-card .imm-list button+button{border-top-color:rgba(84,84,88,.6)}}";
+    (document.head || document.documentElement).appendChild(s);
+  }
+  var ICONS = {
+    reply: "<path d='M9 14 4 9l5-5'/><path d='M4 9h10.5a5.5 5.5 0 0 1 0 11H11'/>",
+    copy: "<rect x='8' y='8' width='12' height='12' rx='2'/><path d='M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2'/>",
+    more: "<circle cx='12' cy='12' r='1'/><circle cx='19' cy='12' r='1'/><circle cx='5' cy='12' r='1'/>"
+  };
+  function menuItem(act, text) {
+    return "<button data-act='" + act + "'><span>" + T(text) + "</span>" +
+      "<svg width='22' height='22' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' " +
+      "stroke-linecap='round' stroke-linejoin='round'>" + ICONS[act] + "</svg></button>";
+  }
+  var menuRow = null;
+  function closeMsgMenu() {
+    var m = document.getElementById("im-msg-menu");
+    if (m && m.parentNode) m.parentNode.removeChild(m);
+    var p = document.querySelector(".im-pressed");
+    if (p) p.classList.remove("im-pressed");
+    menuRow = null;
+  }
+  function toast(text) {
+    var t = document.createElement("div");
+    t.id = "im-msg-toast";
+    t.textContent = text;
+    (document.body || document.documentElement).appendChild(t);
+    setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 1300);
+  }
+  function openMsgMenu(row) {
+    if (document.getElementById("im-msg-menu")) return;
+    msgStyle();
+    feel();
+    menuRow = row;
+    var bubble = msgBubble(row) || row;
+    bubble.classList.add("im-pressed");
+    var text = msgText(row);
+    var react = "";
+    if (msgButton(row, "React")) {
+      for (var i = 0; i < QUICK.length; i++) react += "<button data-emoji='" + QUICK[i] + "'>" + QUICK[i] + "</button>";
+      react = "<div class='imm-react'>" + react + "<button data-act='react' class='imm-plus'>+</button></div>";
+    }
+    var list = (msgButton(row, "Reply") ? menuItem("reply", "Reply") : "") +
+      (text ? menuItem("copy", "Copy") : "") +
+      (msgButton(row, "See more options") ? menuItem("more", "More") : "");
+    var menu = document.createElement("div");
+    menu.id = "im-msg-menu";
+    menu.innerHTML = "<div id='im-msg-card'><div class='imm-grab'></div>" +
+      (text ? "<div class='imm-quote'>" + acctEsc(text.slice(0, 200)) + "</div>" : "") +
+      react + (list ? "<div class='imm-list'>" + list + "</div>" : "") + "</div>";
+    menu.addEventListener("click", function (e) {
+      var r = menuRow;
+      var em = e.target.closest("[data-emoji]");
+      var act = e.target.closest("[data-act]");
+      if (!em && !act && e.target !== menu) return;
+      closeMsgMenu();
+      if (!r) return;
+      if (em) { pickReaction(r, em.getAttribute("data-emoji")); return; }
+      if (!act) return;
+      var a = act.getAttribute("data-act");
+      if (a === "reply") replyTo(r);
+      else if (a === "copy") {
+        var done = function () { toast(T("Copied")); };
+        try { navigator.clipboard.writeText(text).then(done, function () {}); } catch (x) {}
+      } else if (a === "react") { press(msgButton(r, "React")); probeWatch("react"); }
+      else if (a === "more") { press(msgButton(r, "See more options")); probeWatch("more"); }
+    });
+    (document.body || document.documentElement).appendChild(menu);
+  }
+  function press(btn) { if (btn) btn.click(); }
+  function replyTo(row) {
+    press(msgButton(row, "Reply"));
+    // Same gesture, so iOS lets the keyboard come up with the reply.
+    var tb = document.querySelector('div[role="textbox"]');
+    if (tb) tb.focus();
+  }
+  // A quick reaction opens Instagram's own picker and presses the matching
+  // emoji in it. If the picker does not offer that emoji, it simply stays
+  // open for the person to choose, which is Instagram's normal flow.
+  function pickReaction(row, emoji) {
+    var btn = msgButton(row, "React");
+    if (!btn) return;
+    btn.click();
+    probeWatch("react");
+    var want = emoji.replace(/️/g, ""), t0 = Date.now();
+    (function look() {
+      var cands = document.querySelectorAll(
+        "[role='dialog'] [role='button'],[role='menu'] [role='button'],[role='dialog'] button," +
+        "[role='menu'] button,[role='button'] img[alt],button img[alt]");
+      for (var i = 0; i < cands.length; i++) {
+        var c = cands[i];
+        var el = c.tagName === "IMG" ? c.closest("[role='button'],button") : c;
+        if (!el || el.closest("#im-msg-menu") || el.getAttribute("aria-label") === "Double tap to like") continue;
+        var shown = (el.textContent || "").replace(/️/g, "").trim();
+        var s = ((c.getAttribute("alt") || "") + (el.getAttribute("aria-label") || "") + shown).replace(/️/g, "");
+        if (s.indexOf(want) !== -1 && shown.length <= 4) { el.click(); return; }
+      }
+      if (Date.now() - t0 < 1500) setTimeout(look, 80);
+    })();
+  }
+
+  // One touch tracker for all three gestures. The hold fires at 420ms if
+  // the finger has not moved; a sideways drag right locks into the swipe;
+  // anything else is a scroll and belongs to the page.
+  var HOLD_MS = 420, SWIPE_AT = 64, lp = null, lastTap = null;
+  function resetSwipe(row) {
+    row.classList.add("im-swipe-back");
+    row.style.setProperty("--imx", "0px");
+    row.style.setProperty("--imo", "0");
+    setTimeout(function () {
+      row.classList.remove("im-swipe", "im-swipe-back");
+      row.style.removeProperty("--imx");
+      row.style.removeProperty("--imo");
+      row.style.removeProperty("--ims");
+      if (row.dataset.imPos) { row.style.position = ""; delete row.dataset.imPos; }
+    }, 240);
+  }
+  document.addEventListener("touchstart", function (e) {
+    if (!acctPhone || !inThread() || !e.touches || e.touches.length !== 1) { lp = null; return; }
+    if (e.target.closest && e.target.closest("#im-msg-menu,[role='textbox']")) { lp = null; return; }
+    var row = msgRow(e.target);
+    if (!row) { lp = null; return; }
+    msgStyle();
+    var t = e.touches[0];
+    lp = { row: row, x: t.clientX, y: t.clientY, t: Date.now(), lock: null, fired: false, dx: 0, armed: false };
+    var mine = lp;
+    lp.timer = setTimeout(function () {
+      if (lp === mine && !mine.lock) { mine.fired = true; openMsgMenu(mine.row); }
+    }, HOLD_MS);
+  }, { passive: true, capture: true });
+  document.addEventListener("touchmove", function (e) {
+    if (!lp || lp.fired) return;
+    var t = e.touches[0], dx = t.clientX - lp.x, dy = t.clientY - lp.y;
+    if (!lp.lock && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+      clearTimeout(lp.timer);
+      lp.lock = dx > 0 && Math.abs(dx) > Math.abs(dy) * 1.3 && msgButton(lp.row, "Reply") ? "swipe" : "scroll";
+      if (lp.lock === "swipe") {
+        lp.row.classList.add("im-swipe");
+        if (getComputedStyle(lp.row).position === "static") {
+          lp.row.style.position = "relative";
+          lp.row.dataset.imPos = "1";
+        }
+      }
+    }
+    if (lp.lock !== "swipe") return;
+    if (e.cancelable) e.preventDefault();
+    var x = Math.max(0, Math.min(dx * 0.6, 96));
+    lp.dx = x;
+    var p = Math.min(x / SWIPE_AT, 1);
+    lp.row.style.setProperty("--imx", x + "px");
+    lp.row.style.setProperty("--imo", String(p));
+    lp.row.style.setProperty("--ims", String(0.6 + 0.4 * p));
+    if (x >= SWIPE_AT && !lp.armed) { lp.armed = true; feel(); }
+    if (x < SWIPE_AT) lp.armed = false;
+  }, { passive: false, capture: true });
+  function endTouch(e, cancelled) {
+    if (!lp) return;
+    var g = lp;
+    lp = null;
+    clearTimeout(g.timer);
+    if (g.lock === "swipe") {
+      resetSwipe(g.row);
+      if (!cancelled && g.armed) replyTo(g.row);
+      return;
+    }
+    // The menu opened from this press: its lift is not a tap on the page.
+    if (g.fired) { if (e.cancelable) e.preventDefault(); return; }
+    if (cancelled || g.lock || Date.now() - g.t > 300) return;
+    // Double-tap: Instagram likes the message itself; this is the tap.
+    if (lastTap && lastTap.row === g.row && Date.now() - lastTap.t < 330) {
+      lastTap = null;
+      feel();
+    } else {
+      lastTap = { row: g.row, t: Date.now() };
+    }
+  }
+  document.addEventListener("touchend", function (e) { endTouch(e, false); }, { passive: false, capture: true });
+  document.addEventListener("touchcancel", function (e) { endTouch(e, true); }, { passive: true, capture: true });
+
+  // ── TEMPORARY PROBE (remove before shipping) ─────────────────────────
+  // Maps Instagram's thread markup for the message-menu work: element
+  // types, roles, aria-labels and data-* names, never text content. Goes
+  // to the Mac's local system log via the bridge ("probe"), nothing else.
+  // Dumps a skeleton of the first bubbles on opening a chat, then logs
+  // every control Instagram adds for 3s after a press on a bubble.
+  (function probe() {
+    if (!acctPhone) return;
+    function send(tag, obj) {
+      try {
+        window.webkit.messageHandlers.konvoStore.postMessage(
+          { cmd: "probe", id: 0, productId: tag + " " + JSON.stringify(obj) });
+      } catch (e) {}
+    }
+    function label(el) {
+      var a = el.getAttribute && (el.getAttribute("aria-label") || "");
+      return a.length > 40 ? a.slice(0, 40) + "…" : a;
+    }
+    function node(el) {
+      var d = [];
+      for (var i = 0; i < el.attributes.length; i++) {
+        if (el.attributes[i].name.indexOf("data-") === 0) d.push(el.attributes[i].name);
+      }
+      var o = { t: el.tagName.toLowerCase() };
+      if (el.getAttribute("role")) o.r = el.getAttribute("role");
+      if (label(el)) o.a = label(el);
+      if (d.length) o.d = d;
+      if (el.tagName === "IMG" || el.tagName === "VIDEO") o.media = 1;
+      return o;
+    }
+    function skeleton(el, depth) {
+      var o = node(el);
+      if (depth > 0 && el.children.length) {
+        o.c = [];
+        for (var i = 0; i < el.children.length && i < 8; i++) o.c.push(skeleton(el.children[i], depth - 1));
+      }
+      return o;
+    }
+    function ancestry(el) {
+      var out = [];
+      for (var p = el; p && p !== document.body && out.length < 10; p = p.parentElement) out.push(node(p));
+      return out;
+    }
+    var dumped = "";
+    setInterval(function () {
+      if (location.pathname.indexOf("/direct/t/") !== 0 || dumped === location.pathname) return;
+      var groups = document.querySelectorAll("div[role='group']");
+      if (!groups.length) return;
+      dumped = location.pathname;
+      send("bubbles", { n: groups.length });
+      for (var i = Math.max(0, groups.length - 3); i < groups.length; i++) {
+        send("bubble", { up: ancestry(groups[i]), down: skeleton(groups[i], 6) });
+      }
+      var ctrls = document.querySelectorAll("[role='button'][aria-label],button[aria-label],svg[aria-label]");
+      var seen = {};
+      for (var j = 0; j < ctrls.length; j++) seen[label(ctrls[j])] = (ctrls[j].tagName || "").toLowerCase();
+      send("controls", seen);
+    }, 1500);
+    var watching = null;
+    probeWatch = function (tag) { watch(tag); };
+    document.addEventListener("touchstart", function (e) {
+      var g = e.target.closest && e.target.closest("div[role='group']");
+      if (!g) return;
+      send("press", { on: node(e.target), bubble: ancestry(g).slice(0, 3) });
+      watch("press");
+    }, { passive: true, capture: true });
+    function watch(tag) {
+      if (watching) watching.disconnect();
+      var t0 = Date.now();
+      watching = new MutationObserver(function (muts) {
+        muts.forEach(function (m) {
+          m.addedNodes.forEach(function (n) {
+            if (n.nodeType !== 1) return;
+            var hits = [n].concat([].slice.call(n.querySelectorAll(
+              "[role='button'],[role='menu'],[role='menuitem'],[role='dialog'],button,svg[aria-label]")));
+            hits.slice(0, 20).forEach(function (h) {
+              if (h.getAttribute("role") || label(h) || h.tagName === "BUTTON") {
+                var o = { ms: Date.now() - t0, via: tag, el: node(h) };
+                // Emoji only (a reaction picker's buttons): short and free
+                // of letters and digits, so no message text is captured.
+                var em = (h.textContent || "").trim();
+                var img = h.querySelector && h.querySelector("img[alt]");
+                if (em.length && em.length <= 4 && !/[A-Za-z0-9]/.test(em)) o.em = em;
+                if (img && img.alt.length <= 4 && !/[A-Za-z0-9]/.test(img.alt)) o.alt = img.alt;
+                send("added", o);
+              }
+            });
+          });
+        });
+      });
+      watching.observe(document.body, { childList: true, subtree: true });
+      setTimeout(function () { if (watching) { watching.disconnect(); watching = null; } }, 3000);
+    }
   })();
 
   // Both sweeps are whole-document scans (one of them reads textContent off

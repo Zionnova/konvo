@@ -476,7 +476,27 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             guard KonvoStore.keyboardTop < UIScreen.main.bounds.height,
                   g.location(in: nil).y < KonvoStore.keyboardTop - 96
             else { return }
-            wv.endEditing(true)
+            // A tap ON a text field or a control is not a tap away from the
+            // keyboard. Dismissing there ate the second tap iOS uses to show
+            // Paste, closed the keyboard on every field above the composer
+            // (login, search), and on an iPhone SE's short screen took the
+            // note reply's Send button with it: the keyboard dropped, the
+            // sheet moved, and the tap never reached Send (Sep 29). Only a
+            // tap on plain content dismisses; a message bubble counts as
+            // plain content, as in the native app. Ask the page what is
+            // under the finger; CSS zoom on threads can shift coordinates,
+            // so both readings are checked.
+            let p = g.location(in: wv)
+            let js = "(function(x,y){var z=parseFloat(document.documentElement.style.zoom)||1;" +
+                "function keep(e){var c=e&&e.closest&&e.closest('input,textarea,select,button,a,label," +
+                "[contenteditable=\"\"],[contenteditable=\"true\"],[role=\"textbox\"],[role=\"button\"]," +
+                "[role=\"link\"],[role=\"menuitem\"],[role=\"switch\"],[role=\"checkbox\"]');" +
+                "return !!c&&c.getAttribute('aria-label')!=='Double tap to like'}" +
+                "return keep(document.elementFromPoint(x,y))||keep(document.elementFromPoint(x/z,y/z))})" +
+                "(\(p.x),\(p.y))"
+            wv.evaluateJavaScript(js) { [weak wv] result, _ in
+                if (result as? Bool) != true { wv?.endEditing(true) }
+            }
         }
         func gestureRecognizer(
             _ gestureRecognizer: UIGestureRecognizer,
@@ -713,6 +733,13 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             return
         }
 
+        // TEMPORARY PROBE (remove before shipping): the cage's markup notes
+        // for the message-menu work, to the local system log only.
+        if cmd == "probe" {
+            NSLog("KONVO_PROBE %@", productId)
+            return
+        }
+
         // Fire-and-forget funnel event. Never blocks, never replies.
         if cmd == "track" {
             if let event = body["event"] as? String {
@@ -735,6 +762,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
                 var reply: [String: Any]
                 if wantsRestore {
                     if !Self.cookieRestoreSpent,
+                       !UserDefaults.standard.bool(forKey: Self.addingKey),
                        let saved = Self.readCookieSnapshot(), !saved.isEmpty {
                         // Once per launch: a genuine logout would restore
                         // cookies Instagram already killed server-side,
@@ -746,9 +774,16 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
                         reply = ["restored": false]
                     }
                 } else {
-                    let ig = await store.allCookies()
-                        .filter { $0.domain.hasSuffix("instagram.com") }
+                    let ig = await Self.igCookies(store)
                     Self.writeCookieSnapshot(ig)
+                    // The page sends {username, pic} for the switcher.
+                    let meta = productId.data(using: .utf8)
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) }
+                        as? [String: Any] ?? [:]
+                    Self.saveAccount(ig, meta: meta)
+                    if ig.contains(where: { $0.name == "sessionid" }) {
+                        UserDefaults.standard.removeObject(forKey: Self.addingKey)
+                    }
                     reply = ["ok": true, "n": ig.count]
                 }
                 let json: String
@@ -766,7 +801,12 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         }
 
         Task { @MainActor in
-            let reply = await Self.run(cmd, productId)
+            let reply: [String: Any]
+            if cmd.hasPrefix("account") {
+                reply = await Self.accountCommand(cmd, productId, webView)
+            } else {
+                reply = await Self.run(cmd, productId)
+            }
             let json: String
             if let data = try? JSONSerialization.data(withJSONObject: reply),
                let text = String(data: data, encoding: .utf8) {
@@ -792,21 +832,28 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         return dir.appendingPathComponent("konvo-session.plist")
     }()
 
-    static func writeCookieSnapshot(_ cookies: [HTTPCookie]) {
-        let rows = cookies.map { c -> [String: Any] in
+    static func cookieRows(_ cookies: [HTTPCookie]) -> [[String: Any]] {
+        cookies.map { c -> [String: Any] in
             var r: [String: Any] = ["n": c.name, "v": c.value,
                                     "d": c.domain, "p": c.path,
                                     "s": c.isSecure]
             if let e = c.expiresDate { r["e"] = e }
             return r
         }
+    }
+
+    // Session cookies at rest: readable after the first unlock so the
+    // background badge check still runs, never before it (Sep 3).
+    static func writeProtected(_ plist: Any, to url: URL) {
         if let data = try? PropertyListSerialization.data(
-            fromPropertyList: rows, format: .binary, options: 0) {
-            // Session cookies at rest: readable after the first unlock so the
-            // background badge check still runs, never before it (Sep 3).
-            try? data.write(to: cookieFile,
+            fromPropertyList: plist, format: .binary, options: 0) {
+            try? data.write(to: url,
                             options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
         }
+    }
+
+    static func writeCookieSnapshot(_ cookies: [HTTPCookie]) {
+        writeProtected(cookieRows(cookies), to: cookieFile)
     }
 
     static func readCookieSnapshot() -> [HTTPCookie]? {
@@ -814,7 +861,11 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
               let rows = try? PropertyListSerialization.propertyList(
                 from: data, options: [], format: nil) as? [[String: Any]]
         else { return nil }
-        return rows.compactMap { r in
+        return cookies(fromRows: rows)
+    }
+
+    static func cookies(fromRows rows: [[String: Any]]) -> [HTTPCookie] {
+        rows.compactMap { r in
             guard let n = r["n"] as? String, let v = r["v"] as? String,
                   let d = r["d"] as? String, let p = r["p"] as? String
             else { return nil }
@@ -828,6 +879,106 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             if r["s"] as? Bool == true { props[.secure] = "TRUE" }
             return HTTPCookie(properties: props)
         }
+    }
+
+    // ── Accounts (personal build) ────────────────────────────────────
+    // Instagram's web session is one set of cookies, so an account here is
+    // a saved cookie jar, filed under its ds_user_id. Switching swaps the
+    // jar in WebKit's store and reloads the inbox. The standing snapshot
+    // above always follows the active account, so the session rescue and
+    // the background unread check keep working for whichever one is up.
+    // Same protection as the snapshot; never leaves the device.
+    static let accountsFile: URL = cookieFile.deletingLastPathComponent()
+        .appendingPathComponent("konvo-accounts.plist")
+    // Set while a new account signs in (or after signing one out): the
+    // login page must not rescue the previous session back into place.
+    // Cleared by the first settled inbox, or by switching.
+    static let addingKey = "konvoAddingAccount"
+
+    static func readAccounts() -> [[String: Any]] {
+        guard let data = try? Data(contentsOf: accountsFile),
+              let rows = try? PropertyListSerialization.propertyList(
+                from: data, options: [], format: nil) as? [[String: Any]]
+        else { return [] }
+        return rows
+    }
+
+    @MainActor
+    static func igCookies(_ store: WKHTTPCookieStore) async -> [HTTPCookie] {
+        await store.allCookies().filter { $0.domain.hasSuffix("instagram.com") }
+    }
+
+    // Files the live jar under its Instagram id; a jar without a session is
+    // not an account. An empty username or pic keeps what was stored.
+    static func saveAccount(_ ig: [HTTPCookie], meta: [String: Any] = [:]) {
+        guard let uid = ig.first(where: { $0.name == "ds_user_id" })?.value,
+              !uid.isEmpty, ig.contains(where: { $0.name == "sessionid" })
+        else { return }
+        var rows = readAccounts()
+        let i = rows.firstIndex { $0["id"] as? String == uid }
+        var row = i.map { rows[$0] } ?? ["id": uid]
+        for key in ["username", "pic"] {
+            if let v = meta[key] as? String, !v.isEmpty { row[key] = v }
+        }
+        row["cookies"] = cookieRows(ig)
+        if let i { rows[i] = row } else { rows.append(row) }
+        writeProtected(rows, to: accountsFile)
+    }
+
+    // accounts: list them. accountSwitch <id>: file the live jar, load
+    // that one. accountAdd: file the live jar, empty the store, open
+    // Instagram's login. accountRemove <id>: forget it; removing the
+    // active one signs this device out of it and moves to the next saved
+    // account, or to the login page when none is left.
+    @MainActor
+    static func accountCommand(_ cmd: String, _ arg: String,
+                               _ webView: WKWebView) async -> [String: Any] {
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        let live = await igCookies(store)
+        let current = live.first(where: { $0.name == "ds_user_id" })?.value ?? ""
+        let defaults = UserDefaults.standard
+        var target: [String: Any]?
+        var toLogin = false
+        switch cmd {
+        case "accounts":
+            break
+        case "accountSwitch":
+            guard arg != current,
+                  let row = readAccounts().first(where: { $0["id"] as? String == arg })
+            else { return ["ok": false] }
+            saveAccount(live)
+            target = row
+        case "accountAdd":
+            saveAccount(live)
+            toLogin = true
+        case "accountRemove":
+            let rest = readAccounts().filter { $0["id"] as? String != arg }
+            writeProtected(rest, to: accountsFile)
+            if arg == current {
+                if let next = rest.first { target = next } else { toLogin = true }
+            }
+        default:
+            return ["ok": false]
+        }
+        if let target {
+            let jar = cookies(fromRows: target["cookies"] as? [[String: Any]] ?? [])
+            for c in live { await store.deleteCookie(c) }
+            for c in jar { await store.setCookie(c) }
+            writeCookieSnapshot(jar)
+            defaults.removeObject(forKey: addingKey)
+            webView.load(URLRequest(url: URL(string: "https://www.instagram.com/direct/inbox/")!))
+        } else if toLogin {
+            for c in live { await store.deleteCookie(c) }
+            try? FileManager.default.removeItem(at: cookieFile)
+            defaults.set(true, forKey: addingKey)
+            webView.load(URLRequest(url: URL(string: "https://www.instagram.com/accounts/login/")!))
+        }
+        let list = readAccounts().map { r -> [String: Any] in
+            ["id": r["id"] ?? "", "username": r["username"] ?? "", "pic": r["pic"] ?? ""]
+        }
+        let moved = target != nil || toLogin
+        return ["ok": true, "moved": moved, "current": moved ? "" : current,
+                "accounts": list]
     }
 
     // The free trial a product carries, in days, only when THIS user is
@@ -848,6 +999,10 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         }
     }
 
+    // Flip to true on a paid developer account with the Screen Time
+    // extensions and the Family Controls capability in place.
+    static let screenTimeEnabled = false
+
     static func run(_ cmd: String, _ productId: String) async -> [String: Any] {
         switch cmd {
         // ── The Screen Time cage (locked Aug 16) ──────────────────────
@@ -858,6 +1013,9 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         // exist below it, so 15.x answers unsupported and the offer never
         // renders there.
         case "cageStatus":
+            // Personal build (free Apple ID): no Family Controls, so the
+            // Screen Time lock is off and the inbox never shows its button.
+            if !screenTimeEnabled { return ["supported": false] }
             guard #available(iOS 16.0, *) else { return ["supported": false] }
             // Belt and braces for the pass: if a pass is marked active but
             // its window is long over (the monitor extension should have
@@ -912,21 +1070,6 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         case "feedback":
             // The UserJot board as a sheet over the webview (Sep 1).
             DispatchQueue.main.async { UserJot.showFeedback() }
-            return ["ok": true]
-        case "review":
-            // The system's rating sheet, asked from the onboarding screen
-            // that names the years they get back. iOS owns whether it
-            // appears (never in TestFlight, a few times a year at most in
-            // the store); Konvo only asks.
-            if let scene = UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .first(where: { $0.activationState == .foregroundActive }) {
-                if #available(iOS 16.0, *) {
-                    AppStore.requestReview(in: scene)
-                } else {
-                    SKStoreReviewController.requestReview(in: scene)
-                }
-            }
             return ["ok": true]
         case "entitlements":
             return ["entitled": await entitled()]
@@ -1081,10 +1224,11 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         }
     }
 
+    // Personal build: always unlocked. Both the bundled onboarding and the
+    // cage ask this one question, so answering yes here skips the quiz and
+    // never raises the paywall. RevenueCat is never consulted.
     static func entitled() async -> Bool {
-        _ = configureOnce
-        let info = try? await Purchases.shared.customerInfo()
-        return info?.entitlements.active["Pro"] != nil
+        return true
     }
 
     // PostHog capture, fire-and-forget. distinct_id is RevenueCat's
@@ -1124,7 +1268,8 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             "distinct_id": Purchases.shared.appUserID,
             "properties": properties,
         ]
-        guard let url = URL(string: KonvoShared.posthogCapture),
+        guard KonvoShared.reportingEnabled,
+              let url = URL(string: KonvoShared.posthogCapture),
               let body = try? JSONSerialization.data(withJSONObject: payload)
         else { return }
         var request = URLRequest(url: url)
@@ -1234,6 +1379,11 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         let defaults = UserDefaults.standard
         let last = defaults.object(forKey: badgeKey) as? Int
         defaults.set(n, forKey: badgeKey)
+        // The home screen icon carries the unread count, like the native
+        // app. Needs the badge permission; without it this does nothing.
+        if #available(iOS 16.0, *) {
+            try? await UNUserNotificationCenter.current().setBadgeCount(n)
+        }
         var posted = false
         if via == "refresh" || via == "push", let last, n > last {
             let center = UNUserNotificationCenter.current()
@@ -1304,6 +1454,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
     // Sent when the token changes and at most once a day otherwise: the
     // server only needs to know the token is alive.
     static func registerPushToken(_ hex: String) {
+        guard KonvoShared.reportingEnabled else { return }
         let d = UserDefaults.standard
         let same = d.string(forKey: "konvoPushToken") == hex
         let sentAt = d.object(forKey: "konvoPushSent") as? Date ?? .distantPast
@@ -1609,6 +1760,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
     // notification per new claim, and only from a real wake, never from
     // the plain backgrounding that primes the baseline.
     static func checkInvites(via: String) async {
+        guard KonvoShared.reportingEnabled else { return }
         _ = configureOnce
         let s = await inviteStatus()
         guard s["ok"] as? Bool == true, let claims = s["claims"] as? Int else { return }
