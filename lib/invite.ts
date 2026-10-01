@@ -17,6 +17,20 @@ export const getCode = async (handle: string) => (await redis("HGET", "inv:codes
 export const codeOf = async (rc: string) => (await redis("HGET", "inv:rc", rc)) as string | null;
 export const claimsOf = async (handle: string) => Number(await redis("HLEN", `inv:claims:${h(handle)}`)) || 0;
 export const claimedBy = async (friendRc: string) => (await redis("HGET", "inv:claimed", friendRc)) as string | null;
+// Atomic reservations for a claim. The route's checks read and then write,
+// so two claims at the same moment could both pass them: one friend
+// granted twice, or a code past its cap. Each step here is one atomic
+// Redis command; a request that loses gives back what it took.
+export const reserveFriend = async (friendRc: string, handle: string) =>
+  Number(await redis("HSETNX", "inv:claimed", friendRc, h(handle))) === 1;
+export const releaseFriend = (friendRc: string) => redis("HDEL", "inv:claimed", friendRc);
+// The slot number this claim got on the code. The counter is seeded once
+// from the claim list, so codes with claims from before it keep their count.
+export async function reserveSlot(handle: string): Promise<number> {
+  await redis("HSETNX", "inv:claimn", h(handle), await claimsOf(handle));
+  return Number(await redis("HINCRBY", "inv:claimn", h(handle), 1));
+}
+export const releaseSlot = (handle: string) => redis("HINCRBY", "inv:claimn", h(handle), -1);
 export const recordClaim = (handle: string, friendRc: string, friendHandle: string) =>
   Promise.all([
     redis("HSET", `inv:claims:${h(handle)}`, friendRc, JSON.stringify({ handle: friendHandle, at: Date.now() })),

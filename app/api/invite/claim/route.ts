@@ -4,7 +4,7 @@
 import { storeConfigured } from "@/lib/push-store";
 import {
   FREE_DAYS, captureServer, claimedBy, claimsOf, cleanHandle, getCode, grantDays,
-  rcConfigured, recordClaim, validHandle, validRc,
+  rcConfigured, recordClaim, releaseFriend, releaseSlot, reserveFriend, reserveSlot, validHandle, validRc,
 } from "@/lib/invite";
 import { capFor, decideClaim } from "@/lib/invite-rules";
 
@@ -23,14 +23,21 @@ export async function POST(req: Request) {
     cap: capFor(code),
   });
   if (!verdict.ok) return Response.json(verdict, { status: 409 });
+  // The checks above can race a concurrent claim; these cannot.
+  if (!(await reserveFriend(b.rc, code))) return Response.json({ ok: false, reason: "already" }, { status: 409 });
+  const joinN = await reserveSlot(code);
+  if (joinN > capFor(code)) {
+    await Promise.all([releaseSlot(code), releaseFriend(b.rc)]);
+    return Response.json({ ok: false, reason: "cap" }, { status: 409 });
+  }
   const friendHandle = validHandle(b.friend_handle) ? cleanHandle(b.friend_handle) : "";
   await recordClaim(code, b.rc, friendHandle);
   const expires = await grantDays(b.rc);
   const method = b.method === "handle" ? "handle" : "clipboard";
   await Promise.all([
-    captureServer("invite_claimed", b.rc, { method, code, join_n: verdict.joinN }),
+    captureServer("invite_claimed", b.rc, { method, code, join_n: joinN }),
     captureServer("referral_days_granted", b.rc, { role: "friend", days: FREE_DAYS }),
-    captureServer("invite_friend_joined", senderRc!, { code, join_n: verdict.joinN }),
+    captureServer("invite_friend_joined", senderRc!, { code, join_n: joinN }),
   ]);
   return Response.json({ ok: true, expires });
 }

@@ -12,7 +12,16 @@ const eslintConfig = defineConfig([
     "out/**",
     "build/**",
     "next-env.d.ts",
+    // The app's generated build output (Tauri / Xcode), never source.
+    "wrapper/src-tauri/target/**",
+    "wrapper/src-tauri/gen/apple/build/**",
+    "wrapper/node_modules/**",
   ]),
+  // The app's tests and scripts are plain Node (CommonJS) programs.
+  {
+    files: ["wrapper/test/**/*.js", "wrapper/scripts/**/*.js", "wrapper/prototype/**/*.js"],
+    rules: { "@typescript-eslint/no-require-imports": "off" },
+  },
 ]);
 
 export default eslintConfig;

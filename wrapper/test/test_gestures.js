@@ -176,6 +176,41 @@ const haptics = dom => dom.sent.filter(m => m.cmd === 'haptic').length;
   await wait(480);
   assert(!doc.getElementById('im-msg-menu'), 'holding in the composer is text editing, not the menu');
 
+  // 6. A sent reel plays fullscreen over the thread (URL unchanged). The
+  //    thread scale lets go so its Like/Share column fits the screen, the
+  //    reel itself cannot be swiped to the next one, Instagram's sheets
+  //    over it (Share, comments) still scroll, and the message menu stays
+  //    out of the way. Closing it brings the scale back.
+  const r = boot('/direct/t/222/');
+  const rdoc = r.window.document;
+  await wait(900);
+  assert.strictEqual(rdoc.documentElement.style.zoom, '1.07', 'threads are drawn at the thread scale');
+  const player = rdoc.createElement('div');
+  player.innerHTML = '<video id="reel"></video><div role="button" aria-label="Share" id="share"></div>' +
+    '<div role="dialog" id="sheet"><div id="person">a friend</div></div>';
+  rdoc.body.appendChild(player);
+  const vid = rdoc.getElementById('reel');
+  vid.getBoundingClientRect = () => ({ height: r.window.innerHeight, width: 390, top: 0, left: 0 });
+  vid.dispatchEvent(new r.window.Event('play'));
+  assert.strictEqual(rdoc.documentElement.style.zoom, '', 'an open reel is drawn at real size');
+  touch(r, 'touchstart', vid, 200, 400);
+  const swipe = touch(r, 'touchmove', vid, 200, 200);
+  assert(swipe.defaultPrevented, 'the reel cannot be swiped to the next one');
+  touch(r, 'touchend', vid);
+  const person = rdoc.getElementById('person');
+  touch(r, 'touchstart', person, 200, 600);
+  const listScroll = touch(r, 'touchmove', person, 200, 450);
+  assert(!listScroll.defaultPrevented, "Share's list of people still scrolls");
+  touch(r, 'touchend', person);
+  touch(r, 'touchstart', rdoc.getElementById('m1-b'), 100, 200);
+  await wait(480);
+  assert(!rdoc.getElementById('im-msg-menu'), 'no message menu while a reel is playing');
+  touch(r, 'touchend', rdoc.getElementById('m1-b'));
+  player.remove();
+  tap(r, rdoc.body);
+  await wait(400);
+  assert.strictEqual(rdoc.documentElement.style.zoom, '1.07', 'closing the reel restores the thread scale');
+
   console.log('ALL GESTURE TESTS PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });

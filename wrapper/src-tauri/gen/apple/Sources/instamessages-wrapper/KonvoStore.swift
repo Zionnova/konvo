@@ -87,7 +87,12 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
     // use. Superwall rides RevenueCat via the purchase controller above;
     // identify with RC's anonymous id so both dashboards and PostHog join
     // on the same user without Konvo ever having accounts.
+    // Personal build: with reporting off, none of the three SDKs is set up,
+    // so the app never introduces itself to the original project's
+    // RevenueCat, Superwall or UserJot accounts. Everything that needs them
+    // is refused in run() and the anonymous id comes from appUserID below.
     private static let configureOnce: Void = {
+        guard KonvoShared.reportingEnabled else { return }
         Purchases.logLevel = .warn
         Purchases.configure(withAPIKey: "appl_ghuOElWpSeJyXhbJcOKQpQoRSsQ")
         Superwall.configure(
@@ -565,7 +570,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         // get a purchase sheet or an event stream.
         let host = message.frameInfo.securityOrigin.host
         guard message.frameInfo.isMainFrame,
-              host.hasSuffix("instagram.com") || host.hasSuffix("localhost") || host.isEmpty
+              Self.isInstagram(host) || host == "localhost" || host.isEmpty
         else { return }
 
         let productId = body["productId"] as? String ?? ""
@@ -662,7 +667,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         // outside Konvo having never logged in. Loads issued here are exempt.
         if cmd == "go" {
             if let url = URL(string: productId),
-               url.host?.hasSuffix("instagram.com") == true {
+               Self.isInstagram(url.host ?? "") {
                 DispatchQueue.main.async { [weak webView] in
                     webView?.load(URLRequest(url: url))
                 }
@@ -730,13 +735,6 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             DispatchQueue.main.async {
                 KonvoStore.haptic.impactOccurred()
             }
-            return
-        }
-
-        // TEMPORARY PROBE (remove before shipping): the cage's markup notes
-        // for the message-menu work, to the local system log only.
-        if cmd == "probe" {
-            NSLog("KONVO_PROBE %@", productId)
             return
         }
 
@@ -836,7 +834,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         cookies.map { c -> [String: Any] in
             var r: [String: Any] = ["n": c.name, "v": c.value,
                                     "d": c.domain, "p": c.path,
-                                    "s": c.isSecure]
+                                    "s": c.isSecure, "h": c.isHTTPOnly]
             if let e = c.expiresDate { r["e"] = e }
             return r
         }
@@ -849,6 +847,14 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             fromPropertyList: plist, format: .binary, options: 0) {
             try? data.write(to: url,
                             options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            // Live Instagram sessions stay on this phone: never in an
+            // iCloud or computer backup (restoring one means signing in
+            // again). Set after every write; an atomic write replaces the
+            // file and the flag with it.
+            var u = url
+            var rv = URLResourceValues()
+            rv.isExcludedFromBackup = true
+            try? u.setResourceValues(rv)
         }
     }
 
@@ -877,6 +883,15 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
                 props[.expires] = e
             }
             if r["s"] as? Bool == true { props[.secure] = "TRUE" }
+            // HttpOnly has no public property key, but "HttpOnly" is honored
+            // (verified on macOS: isHTTPOnly false without it, true with it).
+            // Without it a restored or switched-in sessionid was readable by
+            // page JavaScript. Rows saved before the flag was stored keep
+            // sessionid HttpOnly, as Instagram always sets it; ds_user_id
+            // must stay readable, the page reads it.
+            if r["h"] as? Bool ?? (n == "sessionid") {
+                props[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+            }
             return HTTPCookie(properties: props)
         }
     }
@@ -903,9 +918,18 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         return rows
     }
 
+    // instagram.com itself or a subdomain of it. A bare suffix test also
+    // matched lookalike hosts (notinstagram.com, evil-instagram.com), which
+    // would have been handed the bridge and had their cookies filed into
+    // account jars. Cookie domains may carry a leading dot.
+    static func isInstagram(_ host: String) -> Bool {
+        let h = host.lowercased().hasPrefix(".") ? String(host.lowercased().dropFirst()) : host.lowercased()
+        return h == "instagram.com" || h.hasSuffix(".instagram.com")
+    }
+
     @MainActor
     static func igCookies(_ store: WKHTTPCookieStore) async -> [HTTPCookie] {
-        await store.allCookies().filter { $0.domain.hasSuffix("instagram.com") }
+        await store.allCookies().filter { isInstagram($0.domain) }
     }
 
     // Files the live jar under its Instagram id; a jar without a session is
@@ -1004,6 +1028,9 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
     static let screenTimeEnabled = false
 
     static func run(_ cmd: String, _ productId: String) async -> [String: Any] {
+        if !KonvoShared.reportingEnabled && sdkCommands.contains(cmd) {
+            return ["ok": false, "entitled": entitled()]
+        }
         switch cmd {
         // ── The Screen Time cage (locked Aug 16) ──────────────────────
         // Shields the native Instagram app so Konvo is the only window to
@@ -1045,7 +1072,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             ]
         case "cagePass":
             guard #available(iOS 16.0, *) else { return ["granted": false] }
-            return await cagePassStart()
+            return cagePassStart()
         case "cageAuthorize":
             guard #available(iOS 16.0, *) else { return ["authorized": false] }
             do {
@@ -1072,7 +1099,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             DispatchQueue.main.async { UserJot.showFeedback() }
             return ["ok": true]
         case "entitlements":
-            return ["entitled": await entitled()]
+            return ["entitled": entitled()]
         case "products":
             // Live localized values (locked decision: never hardcode money).
             // Shapes consumed by pay() in CAGE_SCRIPT. trialDays is present
@@ -1180,7 +1207,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
                     finish()
                 }
             }
-            return ["ok": true, "entitled": await entitled()]
+            return ["ok": true, "entitled": entitled()]
         case "rcPaywall":
             // RevenueCat's remotely designed paywall for the price step
             // (Sep 1), raised from CAGE_SCRIPT when the cage-patch says
@@ -1190,10 +1217,10 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             // injected price screen, the enforcement floor.
             _ = configureOnce
             guard let offering = try? await Purchases.shared.offerings().current,
-                  offering.paywall != nil || offering.paywallComponents != nil
-            else { return ["ok": false, "result": "no_paywall", "entitled": await entitled()] }
+                  offering.hasPaywall
+            else { return ["ok": false, "result": "no_paywall", "entitled": entitled()] }
             let outcome = await presentRCPaywall(offering)
-            var reply: [String: Any] = ["ok": true, "result": outcome.result, "entitled": await entitled()]
+            var reply: [String: Any] = ["ok": true, "result": outcome.result, "entitled": entitled()]
             if let pid = outcome.productId { reply["productId"] = pid }
             return reply
         case "notify":
@@ -1206,7 +1233,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             let center = UNUserNotificationCenter.current()
             let granted = (try? await center.requestAuthorization(
                 options: [.alert, .sound, .badge])) ?? false
-            if granted { await registerForPush() }
+            if granted { registerForPush() }
             if granted, let days = Int(productId), days > 2 {
                 let content = UNMutableNotificationContent()
                 content.title = "Konvo"
@@ -1227,9 +1254,28 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
     // Personal build: always unlocked. Both the bundled onboarding and the
     // cage ask this one question, so answering yes here skips the quiz and
     // never raises the paywall. RevenueCat is never consulted.
-    static func entitled() async -> Bool {
+    static func entitled() -> Bool {
         return true
     }
+
+    // The anonymous id events and the pass bookkeeping carry. RevenueCat's
+    // when its SDK is set up; otherwise a random id made once on this
+    // phone, because Purchases.shared is a fatalError until configured.
+    static var appUserID: String {
+        if KonvoShared.reportingEnabled { _ = configureOnce; return Purchases.shared.appUserID }
+        let d = UserDefaults.standard
+        if let id = d.string(forKey: "konvoLocalId") { return id }
+        let id = "local:" + UUID().uuidString
+        d.set(id, forKey: "konvoLocalId")
+        return id
+    }
+
+    // Commands that need RevenueCat, Superwall or UserJot. Unreachable in
+    // this build (no paywall, invites or feedback board), and refused here
+    // so nothing can reach an SDK that was never set up.
+    static let sdkCommands: Set<String> = [
+        "products", "purchase", "restore", "paywall", "rcPaywall", "invite", "claim", "feedback",
+    ]
 
     // PostHog capture, fire-and-forget. distinct_id is RevenueCat's
     // anonymous app user id so funnels join revenue without any account.
@@ -1265,7 +1311,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         let payload: [String: Any] = [
             "api_key": KonvoShared.posthogKey,
             "event": event,
-            "distinct_id": Purchases.shared.appUserID,
+            "distinct_id": KonvoStore.appUserID,
             "properties": properties,
         ]
         guard KonvoShared.reportingEnabled,
@@ -1332,7 +1378,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             // just read) and the one path every build exercises in the
             // field, so these events also prove the fetch works.
             let bg = UIApplication.shared.beginBackgroundTask(expirationHandler: nil)
-            Task {
+            Task { @MainActor in
                 await checkUnread(via: "background")
                 await checkInvites(via: "background")
                 UIApplication.shared.endBackgroundTask(bg)
@@ -1612,7 +1658,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         // The monitor extension reports its lifecycle to PostHog under the
         // same person; this is how a relock that never fires becomes
         // diagnosable instead of a mystery (first field test, Aug 16).
-        d.set(Purchases.shared.appUserID, forKey: KonvoShared.keyUid)
+        d.set(KonvoStore.appUserID, forKey: KonvoShared.keyUid)
         let now = Date()
         let cal = Calendar.current
         // Every number here derives from PassPolicy: the interval keeps a
@@ -1677,7 +1723,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
               let handle = o["handle"] as? String, let text = o["text"] as? String,
               let link = o["url"] as? String, let url = URL(string: link),
               let front = frontViewController() else { return ["ok": false] }
-        let rc = Purchases.shared.appUserID
+        let rc = KonvoStore.appUserID
         _ = await invitePost("/api/invite/register", ["handle": handle, "rc": rc])
         let pbBefore = UIPasteboard.general.changeCount
         let completed: Bool = await withCheckedContinuation { cont in
@@ -1703,7 +1749,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
     }
     static func inviteStatus() async -> [String: Any] {
         guard var c = URLComponents(string: inviteHost + "/api/invite/status") else { return ["ok": false] }
-        c.queryItems = [URLQueryItem(name: "rc", value: Purchases.shared.appUserID)]
+        c.queryItems = [URLQueryItem(name: "rc", value: KonvoStore.appUserID)]
         guard let u = c.url, let (d, _) = try? await URLSession.shared.data(from: u),
               let j = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] else { return ["ok": false] }
         return j
@@ -1927,7 +1973,7 @@ final class InviteClaimController: UIViewController {
         sub.font = .systemFont(ofSize: 16)
         sub.textColor = .secondaryLabel
         sub.numberOfLines = 0
-        var cfg = UIPasteControl.Configuration()
+        let cfg = UIPasteControl.Configuration()
         cfg.displayMode = .iconAndLabel
         cfg.baseBackgroundColor = .systemBlue
         cfg.baseForegroundColor = .white
@@ -2006,7 +2052,7 @@ final class InviteClaimController: UIViewController {
         status.text = "Checking\u{2026}"
         Task { @MainActor in
             let (code, r) = await KonvoStore.invitePost("/api/invite/claim",
-                ["handle": handle, "rc": Purchases.shared.appUserID, "method": method])
+                ["handle": handle, "rc": KonvoStore.appUserID, "method": method])
             if code == 200, r?["ok"] as? Bool == true {
                 Purchases.shared.invalidateCustomerInfoCache()
                 _ = try? await Purchases.shared.customerInfo(fetchPolicy: .fetchCurrent)

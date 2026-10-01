@@ -13,7 +13,6 @@
 // handler may answer with. Fire-and-forget commands reply with nothing.
 const TABLE = {
   track:         { arg: 'unused (event and props ride the message body)', replies: [] },
-  probe:         { arg: 'TEMPORARY: markup notes (roles, labels, never text) for the local log', replies: [] },
   route:         { arg: 'route name, plus the "-settled" suffix variant', replies: [] },
   nav:           { arg: 'swipe direction for the native transition', replies: [] },
   bg:            { arg: 'CSS color for the native letterbox', replies: [] },
@@ -82,11 +81,31 @@ const handled = new Set([...SWIFT.matchAll(
 assert.deepStrictEqual([...handled].sort(), [...tabled].sort(),
   'the commands the native store handles must equal the table exactly');
 
-// 2b. track() must configure RevenueCat before it reads Purchases.shared
-//     (its distinct_id): build 88 tracked from didFinishLaunching and
-//     RevenueCat's fatalError killed the app on every open (Sep 1).
-assert(/static func track\(_ event: String, _ props: \[String: Any\]\) \{[^}]*?_ = configureOnce[^}]*?Purchases\.shared\.appUserID/s.test(SWIFT),
-  'track() must run configureOnce before touching Purchases.shared');
+// 2b. Purchases.shared is a fatalError until RevenueCat is configured
+//     (build 88 died on every open from exactly that, Sep 1). The personal
+//     build never configures the SDKs while reporting is off, so:
+//     - configureOnce returns early unless reporting is on,
+//     - RevenueCat's id is read only through appUserID, behind that check,
+//     - every bridge command whose handler touches an SDK is refused.
+const configure = SWIFT.slice(SWIFT.indexOf('private static let configureOnce'));
+assert(/^[^}]*guard KonvoShared\.reportingEnabled else \{ return \}/.test(configure.slice(configure.indexOf('{'))),
+  'configureOnce must do nothing unless reporting is on');
+const outside = SWIFT.replace(/private static let configureOnce[\s\S]*?\}\(\)/, '');
+const idReads = outside.match(/Purchases\.shared\.appUserID/g) || [];
+assert.strictEqual(idReads.length, 1, "RevenueCat's id is read in one place only (appUserID)");
+assert(/if KonvoShared\.reportingEnabled \{ _ = configureOnce; return Purchases\.shared\.appUserID \}/.test(SWIFT),
+  'appUserID reads RevenueCat only when reporting is on, after configuring it');
+const runBody = SWIFT.slice(SWIFT.indexOf('static func run(_ cmd: String'), SWIFT.indexOf('static func entitled()'));
+assert(/if !KonvoShared\.reportingEnabled && sdkCommands\.contains\(cmd\)/.test(runBody),
+  'run() refuses SDK commands while reporting is off');
+const refused = new Set([...(SWIFT.match(/static let sdkCommands: Set<String> = \[([^\]]*)\]/) || ['', ''])[1]
+  .matchAll(/"([a-zA-Z]+)"/g)].map(m => m[1]));
+const SDK_USE = /Purchases\.shared|Superwall\.shared|UserJot\.|trialDays\(|inviteShare\(|inviteClaim\(|presentRCPaywall\(|configureOnce/;
+const cases = runBody.split(/\n\s*case "/).slice(1);
+for (const c of cases) {
+  const name = c.slice(0, c.indexOf('"'));
+  if (SDK_USE.test(c)) assert(refused.has(name), `bridge command "${name}" touches an SDK and must be refused`);
+}
 
 // 3. Every reply key the table promises exists somewhere in the store's
 //    source as a quoted key, so a Swift-side rename cannot hide.

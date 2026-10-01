@@ -618,24 +618,21 @@
       }
       return;
     }
-    // TEMPORARY PROBE (remove before shipping): what sits at the top
-    // when no title is found. Lengths, tags and positions only.
-    try {
-      var top = [];
-      for (var j = 0; j < els.length && top.length < 12; j++) {
-        var q = els[j].getBoundingClientRect();
-        if (els[j].childElementCount || q.width === 0 || q.top < 0 || q.top > 140) continue;
-        var tx = (els[j].textContent || "").trim();
-        if (!tx) continue;
-        top.push([els[j].tagName.toLowerCase(), tx.length, /^[A-Za-z0-9._]{2,30}$/.test(tx), Math.round(q.top)]);
-      }
-      window.webkit.messageHandlers.konvoStore.postMessage({ cmd: "probe", id: 0,
-        productId: "titlescan " + JSON.stringify(top) });
-    } catch (x) {}
   }
 
+  // A sent reel opens as a fullscreen player over the thread, URL
+  // unchanged. The thread scale must not apply to it: zoomed 7% past the
+  // screen, its Like / Comment / Share column and bottom edge were cut off
+  // and the video cropped (simulator probe, Sep 30).
+  function playerOpen() {
+    var v = document.querySelectorAll("video");
+    for (var i = 0; i < v.length; i++) {
+      if (v[i].getBoundingClientRect().height > innerHeight * 0.8) return true;
+    }
+    return false;
+  }
   function sizeViewport() {
-    var want = /^\/direct\/t\//.test(location.pathname) ? String(THREAD_SCALE) : "";
+    var want = /^\/direct\/t\//.test(location.pathname) && !playerOpen() ? String(THREAD_SCALE) : "";
     if (document.documentElement.style.zoom !== want) {
       document.documentElement.style.zoom = want;
     }
@@ -1880,6 +1877,9 @@
   }, { capture: true, passive: true });
   ["wheel", "touchmove"].forEach(function (t) {
     document.addEventListener(t, function (e) {
+      // Instagram's sheets over the reel (Share's list of people, comments)
+      // scroll normally; only the reel itself is held in place.
+      if (e.target && e.target.closest && e.target.closest("[role='dialog']")) return;
       // A real drag always opens with touchstart, so the answer is already
       // cached; anything arriving without one (wheel, synthetic events)
       // still gets the real check rather than a stale false.
@@ -1926,7 +1926,14 @@
   // it. They do not bubble but they do capture - hence the third argument.
   ["play", "playing", "loadedmetadata", "canplay"].forEach(function (t) {
     document.addEventListener(t, unmute, true);
+    // The player opening is also when the thread scale has to let go.
+    document.addEventListener(t, function () { if (inThread()) sizeViewport(); }, true);
   });
+  // And closing it (a tap on Close) is when the scale comes back, without
+  // waiting for the next route tick.
+  document.addEventListener("click", function () {
+    if (inThread()) setTimeout(sizeViewport, 350);
+  }, true);
 
   // The paywall, phone only. Konvo is a paid app on iOS: an iPhone at the
   // inbox without an active subscription gets the two-page paywall (S11
@@ -3641,7 +3648,24 @@
   // What the page knows about the signed-in account, for the native save.
   function accountMeta() {
     var un = titleEl && titleEl.isConnected ? (titleEl.textContent || "").trim() : "";
-    return JSON.stringify({ username: /^[A-Za-z0-9._]{1,30}$/.test(un) ? un : "" });
+    if (!/^[A-Za-z0-9._]{1,30}$/.test(un)) un = "";
+    return JSON.stringify({ username: un, pic: ownPic(un) });
+  }
+  // Your own avatar, read off the page: Instagram labels every avatar
+  // "<username>'s profile picture" (the same alt hideProfileLink keys on).
+  // The current_user endpoint refreshAccountMeta asks answers 400 in this
+  // webview (see findMe), so without this the switcher only ever showed
+  // an initial (simulator, Sep 29).
+  function ownPic(un) {
+    if (!un) return "";
+    var want = (un + "'s profile picture").toLowerCase();
+    var imgs = document.querySelectorAll("img[alt$='profile picture']");
+    for (var i = 0; i < imgs.length; i++) {
+      var src = imgs[i].currentSrc || imgs[i].src || "";
+      if ((imgs[i].getAttribute("alt") || "").toLowerCase() === want &&
+          /^https:\/\/[a-z0-9.-]+\.(cdninstagram\.com|fbcdn\.net)\//i.test(src)) return src;
+    }
+    return "";
   }
   // The avatar and the canonical username, once per account per session.
   // Instagram's own endpoint with the headers its web client sends.
@@ -3663,7 +3687,7 @@
         // Switched while this was in flight: the answer belongs to the
         // account that asked, not the one now live.
         if ((document.cookie.match(/(?:^|; )ds_user_id=(\d+)/) || [])[1] !== uid) return;
-        var pic = /^https:\/\/[^\/]+\.(cdninstagram\.com|fbcdn\.net)\//.test(u.profile_pic_url || "")
+        var pic = /^https:\/\/[a-z0-9.-]+\.(cdninstagram\.com|fbcdn\.net)\//i.test(u.profile_pic_url || "")
           ? u.profile_pic_url : "";
         var un = /^[A-Za-z0-9._]{1,30}$/.test(u.username || "") ? u.username : "";
         rememberHandle(un);
@@ -3843,25 +3867,6 @@
   // another account" dialog through (simulator, Sep 29). Every event of
   // the tap is captured on the document before Instagram's root sees it;
   // the lift opens the sheet. The box reaches right for the chevron.
-  // TEMPORARY PROBE (remove before shipping): why the title tap misses
-  // on the real page. Positions and element kinds only.
-  document.addEventListener("touchstart", function (e) {
-    if (!acctPhone || !atInbox() || !e.touches || e.touches[0].clientY > 160) return;
-    var t = e.target, r = titleEl && titleEl.getBoundingClientRect();
-    var chain = [];
-    for (var p = t; p && p !== document.body && chain.length < 6; p = p.parentElement) {
-      chain.push(p.tagName.toLowerCase() + (p.getAttribute("role") ? "[" + p.getAttribute("role") + "]" : "") +
-        (p === titleEl ? "*TITLE*" : ""));
-    }
-    try {
-      window.webkit.messageHandlers.konvoStore.postMessage({ cmd: "probe", id: 0, productId: "titletap " + JSON.stringify({
-        has: !!titleEl, conn: !!(titleEl && titleEl.isConnected), sized: titleSized,
-        tag: titleEl ? titleEl.tagName.toLowerCase() : "", len: titleEl ? (titleEl.textContent || "").length : 0,
-        rect: r ? [Math.round(r.left), Math.round(r.top), Math.round(r.right), Math.round(r.bottom)] : null,
-        pt: [Math.round(e.touches[0].clientX), Math.round(e.touches[0].clientY)],
-        chain: chain, hit: onTitle(e) }) });
-    } catch (x) {}
-  }, { capture: true, passive: true });
   function onTitle(e) {
     if (!acctPhone || !atInbox()) return false;
     if (document.getElementById("im-pay") || document.getElementById("im-acct-sheet")) return false;
@@ -3917,7 +3922,7 @@
       seen[u.username] = 1;
       out.push({
         username: u.username,
-        pic: /^https:\/\/[^\/]+\.(cdninstagram\.com|fbcdn\.net)\//.test(u.profile_pic_url || "") ? u.profile_pic_url : "",
+        pic: /^https:\/\/[a-z0-9.-]+\.(cdninstagram\.com|fbcdn\.net)\//i.test(u.profile_pic_url || "") ? u.profile_pic_url : "",
         fresh: !t.seen || (t.latest_reel_media && t.seen < t.latest_reel_media),
         close: !!t.has_besties_media
       });
@@ -4131,7 +4136,6 @@
   // message row carries a hidden "Message actions" bar with React, Reply
   // and "See more options" (probed in the simulator's live DOM, Sep 28).
   // Nothing is sent any other way. Phone only.
-  var probeWatch = function () {};
   var QUICK = ["❤️", "😂", "😮", "😢", "😡", "👍"];
   function inThread() { return location.pathname.indexOf("/direct/t/") === 0; }
   var BAR = '[role="group"][aria-label="Message actions"]';
@@ -4274,8 +4278,8 @@
       else if (a === "copy") {
         var done = function () { toast(T("Copied")); };
         try { navigator.clipboard.writeText(text).then(done, function () {}); } catch (x) {}
-      } else if (a === "react") { press(msgButton(r, "React")); probeWatch("react"); }
-      else if (a === "more") { press(msgButton(r, "See more options")); probeWatch("more"); }
+      } else if (a === "react") press(msgButton(r, "React"));
+      else if (a === "more") press(msgButton(r, "See more options"));
     });
     (document.body || document.documentElement).appendChild(menu);
   }
@@ -4293,7 +4297,6 @@
     var btn = msgButton(row, "React");
     if (!btn) return;
     btn.click();
-    probeWatch("react");
     var want = emoji.replace(/️/g, ""), t0 = Date.now();
     (function look() {
       var cands = document.querySelectorAll(
@@ -4330,6 +4333,8 @@
   document.addEventListener("touchstart", function (e) {
     if (!acctPhone || !inThread() || !e.touches || e.touches.length !== 1) { lp = null; return; }
     if (e.target.closest && e.target.closest("#im-msg-menu,[role='textbox']")) { lp = null; return; }
+    // A reel playing over the thread owns its own taps and holds.
+    if (playerOpen()) { lp = null; return; }
     var row = msgRow(e.target);
     if (!row) { lp = null; return; }
     msgStyle();
@@ -4388,101 +4393,6 @@
   }
   document.addEventListener("touchend", function (e) { endTouch(e, false); }, { passive: false, capture: true });
   document.addEventListener("touchcancel", function (e) { endTouch(e, true); }, { passive: true, capture: true });
-
-  // ── TEMPORARY PROBE (remove before shipping) ─────────────────────────
-  // Maps Instagram's thread markup for the message-menu work: element
-  // types, roles, aria-labels and data-* names, never text content. Goes
-  // to the Mac's local system log via the bridge ("probe"), nothing else.
-  // Dumps a skeleton of the first bubbles on opening a chat, then logs
-  // every control Instagram adds for 3s after a press on a bubble.
-  (function probe() {
-    if (!acctPhone) return;
-    function send(tag, obj) {
-      try {
-        window.webkit.messageHandlers.konvoStore.postMessage(
-          { cmd: "probe", id: 0, productId: tag + " " + JSON.stringify(obj) });
-      } catch (e) {}
-    }
-    function label(el) {
-      var a = el.getAttribute && (el.getAttribute("aria-label") || "");
-      return a.length > 40 ? a.slice(0, 40) + "…" : a;
-    }
-    function node(el) {
-      var d = [];
-      for (var i = 0; i < el.attributes.length; i++) {
-        if (el.attributes[i].name.indexOf("data-") === 0) d.push(el.attributes[i].name);
-      }
-      var o = { t: el.tagName.toLowerCase() };
-      if (el.getAttribute("role")) o.r = el.getAttribute("role");
-      if (label(el)) o.a = label(el);
-      if (d.length) o.d = d;
-      if (el.tagName === "IMG" || el.tagName === "VIDEO") o.media = 1;
-      return o;
-    }
-    function skeleton(el, depth) {
-      var o = node(el);
-      if (depth > 0 && el.children.length) {
-        o.c = [];
-        for (var i = 0; i < el.children.length && i < 8; i++) o.c.push(skeleton(el.children[i], depth - 1));
-      }
-      return o;
-    }
-    function ancestry(el) {
-      var out = [];
-      for (var p = el; p && p !== document.body && out.length < 10; p = p.parentElement) out.push(node(p));
-      return out;
-    }
-    var dumped = "";
-    setInterval(function () {
-      if (location.pathname.indexOf("/direct/t/") !== 0 || dumped === location.pathname) return;
-      var groups = document.querySelectorAll("div[role='group']");
-      if (!groups.length) return;
-      dumped = location.pathname;
-      send("bubbles", { n: groups.length });
-      for (var i = Math.max(0, groups.length - 3); i < groups.length; i++) {
-        send("bubble", { up: ancestry(groups[i]), down: skeleton(groups[i], 6) });
-      }
-      var ctrls = document.querySelectorAll("[role='button'][aria-label],button[aria-label],svg[aria-label]");
-      var seen = {};
-      for (var j = 0; j < ctrls.length; j++) seen[label(ctrls[j])] = (ctrls[j].tagName || "").toLowerCase();
-      send("controls", seen);
-    }, 1500);
-    var watching = null;
-    probeWatch = function (tag) { watch(tag); };
-    document.addEventListener("touchstart", function (e) {
-      var g = e.target.closest && e.target.closest("div[role='group']");
-      if (!g) return;
-      send("press", { on: node(e.target), bubble: ancestry(g).slice(0, 3) });
-      watch("press");
-    }, { passive: true, capture: true });
-    function watch(tag) {
-      if (watching) watching.disconnect();
-      var t0 = Date.now();
-      watching = new MutationObserver(function (muts) {
-        muts.forEach(function (m) {
-          m.addedNodes.forEach(function (n) {
-            if (n.nodeType !== 1) return;
-            var hits = [n].concat([].slice.call(n.querySelectorAll(
-              "[role='button'],[role='menu'],[role='menuitem'],[role='dialog'],button,svg[aria-label]")));
-            hits.slice(0, 20).forEach(function (h) {
-              if (h.getAttribute("role") || label(h) || h.tagName === "BUTTON") {
-                var o = { ms: Date.now() - t0, via: tag, el: node(h) };
-                // Emoji only (a reaction picker's buttons): short and free
-                // of letters and digits, so no message text is captured.
-                var em = (h.textContent || "").trim();
-                var img = h.querySelector && h.querySelector("img[alt]");
-                if (em.length && em.length <= 4 && !/[A-Za-z0-9]/.test(em)) o.em = em;
-                if (img && img.alt.length <= 4 && !/[A-Za-z0-9]/.test(img.alt)) o.alt = img.alt;
-                send("added", o);
-              }
-            });
-          });
-        });
-      });
-      watching.observe(document.body, { childList: true, subtree: true });
-      setTimeout(function () { if (watching) { watching.disconnect(); watching = null; } }, 3000);
-    }
-  })();
 
   // Both sweeps are whole-document scans (one of them reads textContent off
   // every span/div/a), and Instagram mutates the DOM on every keystroke,

@@ -45,7 +45,16 @@ const SUB: React.CSSProperties = { fontSize: 15, lineHeight: 1.5, color: "#5a647
  */
 export function DownloadModal({ onClose }: { onClose: () => void }) {
   const [step, setStep] = useState<"extension" | "platform">("extension");
-  const [extAdded, setExtAdded] = useState(false);
+  // Read once at mount. The modal only mounts after a click (landing.tsx),
+  // never during the server render, so localStorage is always there; this
+  // replaces a setState inside an effect that cost an extra render.
+  const [extAdded, setExtAdded] = useState(() => {
+    try {
+      return !!localStorage.getItem("konvoExtAdded");
+    } catch {
+      return false;
+    }
+  });
 
   // The page behind the modal used to scroll under the finger, so the card
   // drifted around while you typed. Freeze the body for as long as it is up,
@@ -63,9 +72,6 @@ export function DownloadModal({ onClose }: { onClose: () => void }) {
   }, []);
 
   useEffect(() => {
-    try {
-      if (localStorage.getItem("konvoExtAdded")) setExtAdded(true);
-    } catch {}
     const onVisibility = () => {
       try {
         if (document.visibilityState === "hidden") {

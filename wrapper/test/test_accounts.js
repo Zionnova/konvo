@@ -171,6 +171,21 @@ function accountBridge(list, current) {
   assert(late.window.document.getElementById('im-acct-sheet'), 'a header painted late is still found on the first tap');
   assert.deepStrictEqual(lateSaw, [], 'and Instagram still never sees the press');
 
+  // The account's photo comes off the page (Instagram's avatar alt text):
+  // its own avatar only, never someone else's, never off Instagram's CDN.
+  const pics = boot('/direct/inbox/',
+    '<span id="me">me.main</span>' +
+    '<img alt="someone.else\'s profile picture" src="https://scontent.cdninstagram.com/other.jpg">' +
+    '<img alt="me.main\'s profile picture" src="https://evil.example.com/me.jpg">' +
+    '<img alt="me.main\'s profile picture" src="https://scontent.cdninstagram.com/me.jpg">',
+    { bridge: accountBridge(SAVED.slice(), '1234567') });
+  pics.window.document.getElementById('me').getBoundingClientRect =
+    () => ({ width: 80, top: 40, bottom: 64, left: 16, right: 96 });
+  await settle(2600);
+  const picSave = pics.sent.find(m => m.cmd === 'cookieSave' && JSON.parse(m.productId || '{}').pic);
+  assert(picSave && JSON.parse(picSave.productId).pic === 'https://scontent.cdninstagram.com/me.jpg',
+    "the switcher gets the account's own avatar from the page, from Instagram's CDN only");
+
   // Remove takes two taps and redraws in place.
   tap(inbox, me);
   await settle(50);

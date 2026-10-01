@@ -50,4 +50,5 @@ extension/_metadata/
 .claude-flow/
 .claude/
 
-docs/shipaton/ruvector.db
+# AI agent tooling vector stores (claude-flow / ruvector), never part of the app
+ruvector.db
