@@ -3935,7 +3935,10 @@
     // Seven events per tap reach this; anything below the title strip is
     // answered before any DOM lookup or layout read.
     if (!(p.clientY < 160)) return false;
-    if (document.getElementById("im-pay") || document.getElementById("im-acct-sheet")) return false;
+    // The stories page covers the title; its top strip is the page's own
+    // (simulator, Oct 1: a tap on the page's heading opened the switcher).
+    if (document.getElementById("im-pay") || document.getElementById("im-acct-sheet") ||
+        document.getElementById("im-stories-page")) return false;
     // The settle-time scan can run before Instagram paints its header and
     // then never find the title (simulator probe, Sep 29: no title, the tap
     // went to Instagram). A tap in the top strip looks again, so the first
@@ -4007,6 +4010,10 @@
       "background:rgba(38,38,38,.92);color:#f5f5f7;z-index:2147483000;align-items:center;justify-content:center;" +
       "border:0;padding:0;box-shadow:0 2px 10px rgba(0,0,0,.4)}" +
       "html.im-inbox #im-stories{display:flex}" +
+      // Docked in Instagram's header, left of New message: an icon like
+      // theirs, not a bubble over the chat rows' unread dots.
+      "#im-stories.im-docked{position:static;width:24px;height:24px;margin-right:20px;flex:none;" +
+      "background:none;color:inherit;box-shadow:none;border-radius:0}" +
       "body:has(#im-stories-page) #im-stories{display:none !important}" +
       "#im-stories-page{position:fixed;inset:0;z-index:2147483300;background:#fff;color:#1c1c1e;" +
       "font-family:-apple-system,system-ui,sans-serif;display:flex;flex-direction:column;" +
@@ -4097,7 +4104,24 @@
     (document.body || document.documentElement).appendChild(page);
     loadStories(page);
   }
-  // The entry: a round button above the profile one, same family.
+  // The entry: an icon in the inbox header, left of New message, like the
+  // app's top bar. Floating above the profile button it covered the right
+  // edge of the chat rows (unread dots, mute icons). Instagram's header
+  // (fixed, simulator probe Oct 1) re-renders and drops foreign nodes, so
+  // every sweep re-docks it; with no New message link to sit by, it floats
+  // as before rather than vanish.
+  function dockStories() {
+    if (!storiesBtn || !atInbox()) return;
+    var a = document.querySelector('a[href="/direct/new/"]');
+    if (a && a.parentElement) {
+      if (storiesBtn.nextSibling === a) return;
+      a.parentElement.insertBefore(storiesBtn, a);
+      storiesBtn.classList.add("im-docked");
+    } else if (storiesBtn.classList.contains("im-docked") || !storiesBtn.isConnected) {
+      storiesBtn.classList.remove("im-docked");
+      (document.body || document.documentElement).appendChild(storiesBtn);
+    }
+  }
   if (acctPhone) {
     storiesStyle();
     var storiesBtn = document.createElement("button");
@@ -4107,8 +4131,28 @@
       "<svg width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='currentColor' stroke-width='2' " +
       "stroke-linecap='round'><circle cx='12' cy='12' r='9.5' stroke-dasharray='3.2 2.6'/>" +
       "<circle cx='12' cy='12' r='5'/></svg>";
-    storiesBtn.addEventListener("click", function (e) { e.preventDefault(); openStories(); });
     (document.body || document.documentElement).appendChild(storiesBtn);
+    dockStories();
+    // Instagram's header acts on pointer events and swallows the click
+    // (the title tap hit the same thing, Sep 29), so the button is answered
+    // in the capture phase, before the header sees the touch. touchstart
+    // stays passive; only touchend, which never blocks a scroll, cancels.
+    var onStoriesBtn = function (e) { return storiesBtn.isConnected && storiesBtn.contains(e.target); };
+    ["pointerdown", "mousedown", "pointerup", "mouseup"].forEach(function (type) {
+      document.addEventListener(type, function (e) {
+        if (!onStoriesBtn(e)) return;
+        e.stopPropagation();
+        if (e.cancelable) e.preventDefault();
+      }, { capture: true });
+    });
+    ["touchend", "click"].forEach(function (type) {
+      document.addEventListener(type, function (e) {
+        if (!onStoriesBtn(e)) return;
+        e.stopPropagation();
+        if (e.cancelable) e.preventDefault();
+        openStories();
+      }, { capture: true, passive: false });
+    });
   }
   // Back from the viewer (it exits through "/", which the cage sends to
   // the inbox): the stories page comes back, like closing a story in the app.
@@ -4481,7 +4525,7 @@
     hideProfileLink();
     // Moved here from the 800ms tick: re-tag only when Instagram actually
     // re-rendered something (its re-renders drop the tags).
-    if (atInbox()) sweepKeepBack();
+    if (atInbox()) { sweepKeepBack(); dockStories(); }
     // A reel player closing is a DOM change too: give the thread its scale
     // back. Only while the scale is off, so ordinary chat changes skip it.
     if (/iPhone|iPad|iPod/.test(navigator.userAgent) && location.pathname.indexOf("/direct/t/") === 0 &&

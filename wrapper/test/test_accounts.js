@@ -104,6 +104,15 @@ function accountBridge(list, current) {
   // backdrop closes it.
   tap(inbox, sheet);
   assert(!doc.getElementById('im-acct-sheet'), 'the backdrop closes the sheet');
+  // With the stories page up, the title underneath is not tappable.
+  tap(inbox, doc.getElementById('im-stories'));
+  await settle(30);
+  assert(doc.getElementById('im-stories-page'), 'the stories page is open');
+  tap(inbox, me);
+  await settle(50);
+  assert(!doc.getElementById('im-acct-sheet'), 'a tap on the stories page never opens the switcher');
+  tap(inbox, doc.querySelector("#im-stories-page [data-act='close']"));
+  assert(!doc.getElementById('im-stories-page'), 'closed again');
   const nearby = new inbox.window.MouseEvent('click', { bubbles: true, cancelable: true, clientX: 120, clientY: 50 });
   doc.body.dispatchEvent(nearby);
   await settle(50);

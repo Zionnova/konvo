@@ -200,6 +200,34 @@ function touch(dom, type, el, x, y) {
   assert(!/html:not\(\.im-inbox\)[^{]*animation-play-state|^\*\{animation-play-state/.test(anim),
     'nothing is paused outside the inbox');
 
+  // 9. The Stories button sits in Instagram's header, left of New message,
+  //    not floating over the chat rows; Instagram re-rendering the header
+  //    gets it re-docked, and with no header it still floats.
+  const HEADER = '<div role="navigation" id="nav"><div id="slot"><a href="/direct/new/" id="new">+</a></div></div>';
+  const hd = boot('/direct/inbox/', { html: HEADER });
+  const hdoc = hd.window.document;
+  let sb = hdoc.getElementById('im-stories');
+  assert.strictEqual(sb.nextSibling, hdoc.getElementById('new'), 'the button sits just left of New message');
+  assert(sb.classList.contains('im-docked'), 'styled as a header icon');
+  hdoc.getElementById('nav').remove();
+  hdoc.body.insertAdjacentHTML('afterbegin', HEADER);   // Instagram re-renders its header
+  await wait(1700);   // a sweep (idle callback, 1200ms timeout)
+  sb = hdoc.getElementById('im-stories');
+  assert(sb && sb.nextSibling === hdoc.getElementById('new'), 'a re-rendered header gets the button back');
+  let igSaw = 0;   // Instagram's header handlers never get the tap
+  ['pointerup', 'click'].forEach(t => hdoc.getElementById('nav').addEventListener(t, () => igSaw++, true));
+  sb.dispatchEvent(new hd.window.Event('pointerup', { bubbles: true, cancelable: true }));
+  tap(hd, sb);
+  await wait(30);
+  assert(hdoc.getElementById('im-stories-page'), 'the docked button still opens the stories page');
+  assert.strictEqual(igSaw, 0, "Instagram's header never sees the tap");
+  const css = [...hdoc.querySelectorAll('style')].map(s => s.textContent).join('');
+  assert(/#im-stories\.im-docked\{position:static/.test(css), 'docked, it is not fixed over the rows');
+  const bare = boot('/direct/inbox/');
+  const bb = bare.window.document.getElementById('im-stories');
+  assert(bb.parentElement === bare.window.document.body && !bb.classList.contains('im-docked'),
+    'with no header to sit in, it floats as before');
+
   console.log('ALL STORIES TESTS PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });
