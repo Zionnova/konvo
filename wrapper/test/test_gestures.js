@@ -211,6 +211,31 @@ const haptics = dom => dom.sent.filter(m => m.cmd === 'haptic').length;
   await wait(400);
   assert.strictEqual(rdoc.documentElement.style.zoom, '1.07', 'closing the reel restores the thread scale');
 
+  // 7. Scroll performance (Oct 1): no blocking touchmove listener where
+  //    nothing needs one. The inbox gets none; a fullscreen player opening
+  //    on any route attaches the reel hold; leaving for the inbox drops it.
+  const inb = boot('/direct/inbox/');
+  await wait(900);
+  const ivid = inb.window.document.createElement('video');
+  ivid.getBoundingClientRect = () => ({ height: inb.window.innerHeight, width: 390, top: 0, left: 0 });
+  inb.window.document.body.appendChild(ivid);
+  touch(inb, 'touchstart', ivid, 200, 400);
+  const free = touch(inb, 'touchmove', ivid, 200, 200);
+  assert(!free.defaultPrevented, 'the inbox has no blocking touch listener before any player opens');
+  touch(inb, 'touchend', ivid);
+  ivid.dispatchEvent(new inb.window.Event('play'));
+  touch(inb, 'touchstart', ivid, 200, 400);
+  const held = touch(inb, 'touchmove', ivid, 200, 200);
+  assert(held.defaultPrevented, 'a fullscreen player opening on any route attaches the reel hold');
+  touch(inb, 'touchend', ivid);
+  ivid.remove();
+  inb.window.__loc.pathname = '/someone/';
+  await wait(900);
+  inb.window.__loc.pathname = '/direct/inbox/';
+  await wait(900);
+  const after = touch(inb, 'touchmove', inb.window.document.body, 200, 200);
+  assert(!after.defaultPrevented, 'back on the inbox, the hold is detached again');
+
   console.log('ALL GESTURE TESTS PASS');
   process.exit(0);
 })().catch(e => { console.error(e); process.exit(1); });

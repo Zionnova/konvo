@@ -130,12 +130,12 @@ function touch(dom, type, el, x, y) {
   let nexts = 0;
   ad.window.document.getElementById('next').addEventListener('click', () => nexts++);
   ad.window.Element.prototype.getClientRects = function () { return [{}]; };
-  await wait(500);
+  await wait(900);   // the check runs every 700ms
   assert.strictEqual(nexts, 1, 'a sponsored story is skipped');
   const friend = boot('/stories/someone/456/', { html: '<div><span>2h</span></div><div role="button" aria-label="Next" id="next"></div>' });
   let fnext = 0;
   friend.window.document.getElementById('next').addEventListener('click', () => fnext++);
-  await wait(500);
+  await wait(900);   // the check runs every 700ms
   assert.strictEqual(fnext, 0, "a friend's story is never skipped");
 
   // 6. Pull to refresh: a downward drag from the top of the inbox list
@@ -188,6 +188,17 @@ function touch(dom, type, el, x, y) {
   const cssText = [...mine.window.document.querySelectorAll('style')].map(s => s.textContent).join('');
   assert(/html:not\(\.im-own-profile\) a:has\(svg\[aria-label="New post"\]\)/.test(cssText),
     'New post stays hidden everywhere else');
+
+  // 8. Battery: Instagram's inbox animations are paused (they kept WebKit
+  //    redrawing ~77 times a second while idle), only on the inbox, and
+  //    Konvo's own animated pieces (ids im-*) are exempt.
+  const anim = [...mine.window.document.querySelectorAll('style')].map(s => s.textContent).join('');
+  assert(anim.includes("html.im-inbox *,html.im-inbox *::before,html.im-inbox *::after{animation-play-state:paused !important}"),
+    "Instagram's animations are paused on the inbox");
+  assert(anim.includes("html.im-inbox [id^='im-'],html.im-inbox [id^='im-'] *{animation-play-state:running !important}"),
+    "Konvo's own spinner and sheets keep animating");
+  assert(!/html:not\(\.im-inbox\)[^{]*animation-play-state|^\*\{animation-play-state/.test(anim),
+    'nothing is paused outside the inbox');
 
   console.log('ALL STORIES TESTS PASS');
   process.exit(0);

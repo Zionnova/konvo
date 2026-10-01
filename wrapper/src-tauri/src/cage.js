@@ -1066,8 +1066,21 @@
 
   function enforce() {
     if (!location.hostname.endsWith("instagram.com")) return;
-    if (/iPhone|iPad|iPod/.test(navigator.userAgent)) sizeViewport();
-    if (atInbox()) sweepKeepBack();
+    // Per-navigation work runs once per route, not every 800ms tick (Oct 1
+    // efficiency pass: the tick cost 6-13ms in a long thread). The scale,
+    // the back-arrow tags and the route classes only change with the path;
+    // the reel player re-sizes through media and tap events, and Instagram
+    // re-rendering re-tags through the mutation sweep.
+    var moved = location.pathname !== enforcedPath;
+    enforcedPath = location.pathname;
+    if (moved) {
+      if (/iPhone|iPad|iPod/.test(navigator.userAgent)) sizeViewport();
+      if (atInbox()) sweepKeepBack();
+      syncOwnProfile();
+      document.documentElement.classList.toggle("im-thread", location.pathname.indexOf("/direct/t/") === 0);
+      if (location.pathname.indexOf("/direct/t/") !== 0) closeMsgMenu();
+      syncTouchMode();
+    }
     if (blocked(location.pathname)) {
       try { window.stop(); } catch (e) {}
       location.replace("/direct/inbox/");
@@ -1091,7 +1104,9 @@
       loginAccountsButton();
       showKeyTip(ls);
       pollLoginErrors(ls);
-    } else if (signedIn()) {
+    } else if ((moved || document.documentElement.classList.contains("im-sheet")) && signedIn()) {
+      // Only when there is a sheet to take down, or once per route: this
+      // read document.cookie (WebKit serializes every cookie) every tick.
       dropLoginSheet();
     }
     // Session rescue: landing on the login page with no session cookie
@@ -1115,13 +1130,6 @@
     // keeping the thread view's back-to-inbox arrow.
     var ib = atInbox();
     document.documentElement.classList.toggle("im-inbox", ib);
-    // Your own profile is where Instagram's "New post" is allowed to show.
-    var mine = myHandle();
-    document.documentElement.classList.toggle("im-own-profile",
-      !!mine && location.pathname.toLowerCase() === "/" + mine.toLowerCase() + "/");
-    // Thread flag for the message gestures' CSS; a menu never outlives it.
-    document.documentElement.classList.toggle("im-thread", location.pathname.indexOf("/direct/t/") === 0);
-    if (location.pathname.indexOf("/direct/t/") !== 0) closeMsgMenu();
     // Tell the native side when the route crosses the inbox boundary: the
     // back-swipe keeps an inbox snapshot to reveal under the drag, because
     // Instagram takes ~300ms to render history.back() and the live page
@@ -1136,7 +1144,11 @@
     // that is already fixed. Set before focus on purpose: iOS reads
     // keyboard traits at focus time and ignores changes made after.
     if (r === "thread") {
-      var tb = document.querySelector('div[role="textbox"]');
+      // The composer is kept and only searched for again once Instagram has
+      // replaced it (per thread, per send): an attribute query walked the
+      // whole thread's DOM every tick, the bulk of a long chat's tick cost.
+      if (!composerEl || !composerEl.isConnected) composerEl = document.querySelector('div[role="textbox"]');
+      var tb = composerEl;
       if (tb && tb.getAttribute("autocorrect") !== "on") {
         tb.setAttribute("autocorrect", "on");
         tb.setAttribute("autocapitalize", "sentences");
@@ -1256,7 +1268,14 @@
       }
     }
   }
-  var lastRoute = null, lastLoginStage = null;
+  var lastRoute = null, lastLoginStage = null, enforcedPath = null, composerEl = null;
+  // Your own profile is where Instagram's "New post" is allowed to show.
+  // Per route (enforce) and when the handle is first learned.
+  function syncOwnProfile() {
+    var mine = myHandle();
+    document.documentElement.classList.toggle("im-own-profile",
+      !!mine && location.pathname.toLowerCase() === "/" + mine.toLowerCase() + "/");
+  }
   var cookieRestoreTried = false;
   // Every screen change gets the same push, wherever it goes - a DM, a
   // profile from a DM, a profile from search. pushState is Instagram's
@@ -1604,6 +1623,14 @@
     // land immediately. Pinch zoom on photos still works.
     "*{-webkit-tap-highlight-color:transparent}" +
     "html{touch-action:manipulation}" +
+    // Battery (Oct 1): Instagram's inbox animations - the notes row's music
+    // bars above all - made WebKit redraw ~77 times a second while idle.
+    // Paused on the inbox only, measured on the simulator: web CPU 20.5% ->
+    // 3.5%, app 5.3% -> 2.6%. Threads, stories and reels keep theirs.
+    // Konvo's own pieces (ids im-*: the pull spinner, the sheets) keep
+    // running; the attribute selector outranks the universal one.
+    "html.im-inbox *,html.im-inbox *::before,html.im-inbox *::after{animation-play-state:paused !important}" +
+    "html.im-inbox [id^='im-'],html.im-inbox [id^='im-'] *{animation-play-state:running !important}" +
     // No browser callout menus on app chrome: long-pressing an avatar or
     // a button in a native app does not offer Save Image or Copy Link.
     // Message TEXT is deliberately untouched - codes and addresses have to
@@ -1869,25 +1896,49 @@
   // pointermove is gone on purpose: iOS fires it alongside touchmove, so
   // it doubled the work for nothing.
   document.addEventListener("touchstart", function () {
-    reeling = watchingReel();
+    // Only where the reel hold is attached; elsewhere the answer is unused.
+    reeling = holdOn ? watchingReel() : false;
     reelKnown = true;
   }, { capture: true, passive: true });
   document.addEventListener("touchend", function () {
     reelKnown = false;
   }, { capture: true, passive: true });
-  ["wheel", "touchmove"].forEach(function (t) {
-    document.addEventListener(t, function (e) {
-      // Instagram's sheets over the reel (Share's list of people, comments)
-      // scroll normally; only the reel itself is held in place.
-      if (e.target && e.target.closest && e.target.closest("[role='dialog']")) return;
-      // A real drag always opens with touchstart, so the answer is already
-      // cached; anything arriving without one (wheel, synthetic events)
-      // still gets the real check rather than a stale false.
-      if (!(t === "touchmove" && reelKnown ? reeling : watchingReel())) return;
-      e.preventDefault();
-      e.stopImmediatePropagation();
-    }, { capture: true, passive: false });
-  });
+  function holdReel(e) {
+    // Instagram's sheets over the reel (Share's list of people, comments)
+    // scroll normally; only the reel itself is held in place.
+    if (e.target && e.target.closest && e.target.closest("[role='dialog']")) return;
+    // A real drag always opens with touchstart, so the answer is already
+    // cached; anything arriving without one (wheel, synthetic events)
+    // still gets the real check rather than a stale false.
+    if (!(e.type === "touchmove" && reelKnown ? reeling : watchingReel())) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }
+  document.addEventListener("wheel", holdReel, { capture: true, passive: false });
+  // A non-passive touchmove listener makes iOS hold every scroll until the
+  // page's JavaScript has run (Oct 1 efficiency pass). The two that need
+  // preventDefault, this reel hold and the swipe to reply, are attached only
+  // where they can act: threads, a reel page, the story viewer, or anywhere
+  // a fullscreen player has opened. The inbox and profiles scroll freely.
+  var holdFns = [holdReel], holdOn = false;
+  function syncTouchMode(playerUp) {
+    var p = location.pathname;
+    var want = !!playerUp || p.indexOf("/direct/t/") === 0 || /^\/reels?\//.test(p) ||
+      p.indexOf("/stories/") === 0;
+    if (want === holdOn) return;
+    holdOn = want;
+    holdFns.forEach(function (fn) {
+      if (want) document.addEventListener("touchmove", fn, { capture: true, passive: false });
+      else document.removeEventListener("touchmove", fn, { capture: true });
+    });
+  }
+  function addHold(fn) {
+    holdFns.push(fn);
+    if (holdOn) document.addEventListener("touchmove", fn, { capture: true, passive: false });
+  }
+  // From the first instant of the document, not the first 800ms tick: a page
+  // loaded straight into a thread or a reel is held from its first touch.
+  syncTouchMode();
   document.addEventListener("keydown", function (e) {
     // Key test FIRST: watchingReel() forces layout, and this fires on
     // every character typed into a message.
@@ -1926,8 +1977,15 @@
   // it. They do not bubble but they do capture - hence the third argument.
   ["play", "playing", "loadedmetadata", "canplay"].forEach(function (t) {
     document.addEventListener(t, unmute, true);
-    // The player opening is also when the thread scale has to let go.
-    document.addEventListener(t, function () { if (inThread()) sizeViewport(); }, true);
+    // The player opening is also when the thread scale has to let go, and
+    // (on any route) when the reel hold has to be attached. One box read on
+    // the video that started, rather than a scan of every video.
+    document.addEventListener(t, function (e) {
+      var v = e.target;
+      if (!v || !v.getBoundingClientRect || v.getBoundingClientRect().height <= innerHeight * 0.8) return;
+      syncTouchMode(true);
+      if (inThread()) sizeViewport();
+    }, true);
   });
   // And closing it (a tap on Close) is when the scale comes back, without
   // waiting for the next route tick.
@@ -3618,7 +3676,9 @@
     if (cached()) goAuto();
     // Same belt-and-braces cadence as enforce(): the inbox is reached by SPA
     // navigation after login, which fires no event this script can hook.
-    setInterval(ensure, 800);
+    // Personal build: no 800ms re-check. cached() is always true, so the
+    // tick could only ever return early; the Screen Time setup paths call
+    // ensure() themselves.
     ensure();
   })();
 
@@ -3638,7 +3698,9 @@
   }
   function rememberHandle(u) {
     if (!/^[A-Za-z0-9._]{1,30}$/.test(u || "")) return;
+    if (myHandle() === u) return;
     try { localStorage.setItem(meKey(), u); } catch (e) {}
+    syncOwnProfile();
   }
   function acctEsc(s) {
     return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
@@ -3869,13 +3931,16 @@
   // the lift opens the sheet. The box reaches right for the chevron.
   function onTitle(e) {
     if (!acctPhone || !atInbox()) return false;
-    if (document.getElementById("im-pay") || document.getElementById("im-acct-sheet")) return false;
     var p = (e.changedTouches && e.changedTouches[0]) || (e.touches && e.touches[0]) || e;
+    // Seven events per tap reach this; anything below the title strip is
+    // answered before any DOM lookup or layout read.
+    if (!(p.clientY < 160)) return false;
+    if (document.getElementById("im-pay") || document.getElementById("im-acct-sheet")) return false;
     // The settle-time scan can run before Instagram paints its header and
     // then never find the title (simulator probe, Sep 29: no title, the tap
     // went to Instagram). A tap in the top strip looks again, so the first
     // tap on the name always knows where it is. Only the top strip pays.
-    if ((!titleEl || !titleEl.isConnected) && p.clientY < 160) { titleSized = false; sizeInboxTitle(); }
+    if (!titleEl || !titleEl.isConnected) { titleSized = false; sizeInboxTitle(); }
     if (!titleEl || !titleEl.isConnected) return false;
     var r = titleEl.getBoundingClientRect();
     return titleEl.contains(e.target) ||
@@ -3887,7 +3952,9 @@
       if (!onTitle(e)) return;
       e.stopPropagation();
       if (type !== "touchstart" && e.cancelable) e.preventDefault();
-    }, { capture: true, passive: false });
+    // touchstart never cancels, so it stays passive: a non-passive one would
+    // make iOS hold every scroll start for this script.
+    }, { capture: true, passive: type === "touchstart" });
   });
   ["touchend", "click"].forEach(function (type) {
     document.addEventListener(type, function (e) {
@@ -4053,25 +4120,29 @@
   // Instagram slips ads between friends' stories; skip past them. A leaf
   // reading exactly "Sponsored" marks one; the viewer's own Next moves on.
   var adSkippedAt = 0;
+  // One native XPath query instead of reading textContent off every span
+  // and div in JavaScript (Oct 1 efficiency pass); 700ms is still well
+  // inside an ad's display time.
+  var AD_XPATH = "//*[self::span or self::div][not(*)][normalize-space(.)='Sponsored']";
   if (acctPhone) setInterval(function () {
     if (location.pathname.indexOf("/stories/") !== 0 || Date.now() - adSkippedAt < 900) return;
-    var els = document.querySelectorAll("span,div");
-    for (var i = 0; i < els.length; i++) {
-      var el = els[i];
-      if (el.childElementCount || (el.textContent || "").trim() !== "Sponsored") continue;
-      if (!el.getClientRects().length) continue;
+    var hits;
+    try { hits = document.evaluate(AD_XPATH, document, null, XPathResult.ORDERED_NODE_SNAPSHOT_TYPE, null); }
+    catch (e) { return; }
+    for (var i = 0; i < hits.snapshotLength; i++) {
+      if (!hits.snapshotItem(i).getClientRects().length) continue;
       var next = document.querySelector("[aria-label='Next'],[aria-label='Next story']");
       if (next) { adSkippedAt = Date.now(); next.click(); }
       return;
     }
-  }, 400);
+  }, 700);
 
   // ── Pull to refresh (inbox) ───────────────────────────────────────────
   // Instagram scrolls the inbox inside its own box, not the page, so the
   // native refresh control never engages (simulator, Sep 29). This tracks
   // a downward drag that starts with that box at its top, shows a spinner
   // pill, and reloads past the threshold.
-  var PULL_AT = 72, pull = null;
+  var PULL_AT = 72, pull = null, pullBox = null;
   function scroller(el) {
     for (var p = el; p && p !== document.documentElement; p = p.parentElement) {
       var oy = getComputedStyle(p).overflowY;
@@ -4102,7 +4173,10 @@
     pull = null;
     if (!acctPhone || !atInbox() || !e.touches || e.touches.length !== 1) return;
     if (e.target.closest && e.target.closest("#im-acct-sheet,#im-stories-page,#im-stories,#im-me,#im-heart")) return;
-    var sc = scroller(e.target);
+    // The list box is found once and reused while it lives: the walk reads
+    // computed styles up the tree on every touch otherwise.
+    var sc = pullBox && pullBox.isConnected && pullBox.contains(e.target) ? pullBox : scroller(e.target);
+    if (sc !== document.scrollingElement && sc !== document.documentElement) pullBox = sc;
     if (sc.scrollTop > 0) return;
     pull = { sc: sc, y: e.touches[0].clientY, x: e.touches[0].clientX, d: 0, armed: false };
   }, { passive: true, capture: true });
@@ -4334,7 +4408,7 @@
     if (!acctPhone || !inThread() || !e.touches || e.touches.length !== 1) { lp = null; return; }
     if (e.target.closest && e.target.closest("#im-msg-menu,[role='textbox']")) { lp = null; return; }
     // A reel playing over the thread owns its own taps and holds.
-    if (playerOpen()) { lp = null; return; }
+    if (reelKnown ? reeling : playerOpen()) { lp = null; return; }
     var row = msgRow(e.target);
     if (!row) { lp = null; return; }
     msgStyle();
@@ -4345,7 +4419,8 @@
       if (lp === mine && !mine.lock) { mine.fired = true; openMsgMenu(mine.row); }
     }, HOLD_MS);
   }, { passive: true, capture: true });
-  document.addEventListener("touchmove", function (e) {
+  // Attached through addHold: non-passive only where the hold is on.
+  addHold(function swipeMove(e) {
     if (!lp || lp.fired) return;
     var t = e.touches[0], dx = t.clientX - lp.x, dy = t.clientY - lp.y;
     if (!lp.lock && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
@@ -4369,7 +4444,7 @@
     lp.row.style.setProperty("--ims", String(0.6 + 0.4 * p));
     if (x >= SWIPE_AT && !lp.armed) { lp.armed = true; feel(); }
     if (x < SWIPE_AT) lp.armed = false;
-  }, { passive: false, capture: true });
+  });
   function endTouch(e, cancelled) {
     if (!lp) return;
     var g = lp;
@@ -4402,7 +4477,16 @@
   // 400ms. The CSS rules hide the same doorways instantly anyway; these
   // scans are the fallback for markup the selectors miss.
   var sweepPending = false, sweptAt = 0;
-  function sweep() { hideProfileLink(); }
+  function sweep() {
+    hideProfileLink();
+    // Moved here from the 800ms tick: re-tag only when Instagram actually
+    // re-rendered something (its re-renders drop the tags).
+    if (atInbox()) sweepKeepBack();
+    // A reel player closing is a DOM change too: give the thread its scale
+    // back. Only while the scale is off, so ordinary chat changes skip it.
+    if (/iPhone|iPad|iPod/.test(navigator.userAgent) && location.pathname.indexOf("/direct/t/") === 0 &&
+        document.documentElement.style.zoom === "") sizeViewport();
+  }
   function scheduleSweep() {
     if (sweepPending) return;
     sweepPending = true;
