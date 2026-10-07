@@ -12,6 +12,8 @@
 // window.__konvoStoreReply(id, {...}); `replies` lists every key a
 // handler may answer with. Fire-and-forget commands reply with nothing.
 const TABLE = {
+  shellState: { arg: "JSON {ready, tab, draft}", replies: [] },
+  shellAccounts: { arg: "unused (native account sheet)", replies: [] },
   track:         { arg: 'unused (event and props ride the message body)', replies: [] },
   route:         { arg: 'route name, plus the "-settled" suffix variant', replies: [] },
   nav:           { arg: 'swipe direction for the native transition', replies: [] },
@@ -24,10 +26,10 @@ const TABLE = {
   cookieSave:    { arg: 'JSON {username, pic} filed with the account for the switcher; may be empty', replies: ['ok', 'n'] },
   // Accounts (personal build): one saved cookie jar per Instagram account.
   // moved = the store navigated (switched, or signed out to the login page).
-  accounts:      { arg: 'unused', replies: ['ok', 'moved', 'current', 'accounts'] },
-  accountSwitch: { arg: 'ds_user_id of the saved account to load', replies: ['ok', 'moved', 'current', 'accounts'] },
-  accountAdd:    { arg: 'unused (file the live jar, open the login page)', replies: ['ok', 'moved', 'current', 'accounts'] },
-  accountRemove: { arg: 'ds_user_id to forget; the live one signs this device out of it', replies: ['ok', 'moved', 'current', 'accounts'] },
+  accounts:      { arg: 'unused', replies: ['ok', 'moved', 'current', 'accounts', 'adding', 'previous'] },
+  accountSwitch: { arg: 'ds_user_id of the saved account to load', replies: ['ok', 'moved', 'current', 'accounts', 'adding', 'previous'] },
+  accountAdd:    { arg: 'unused (file the live jar, open the login page)', replies: ['ok', 'moved', 'current', 'accounts', 'adding', 'previous'] },
+  accountRemove: { arg: 'ds_user_id to forget; the live one signs this device out of it', replies: ['ok', 'moved', 'current', 'accounts', 'adding', 'previous'] },
   cookieRestore: { arg: 'unused', replies: ['restored', 'n'] },
   cageStatus:    { arg: 'unused', replies: ['supported', 'authorized', 'picked',
                                             'active', 'passAvailable', 'passMins',

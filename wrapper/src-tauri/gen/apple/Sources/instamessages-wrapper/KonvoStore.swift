@@ -423,7 +423,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
                     || g.velocity(in: wv).x > 600
                 if commit {
                     // The small confirmation buzz a native back-swipe has.
-                    KonvoStore.haptic.impactOccurred()
+                    if !UserDefaults.standard.bool(forKey: "konvoHapticsDisabled") { KonvoStore.haptic.impactOccurred() }
                     KonvoStore.swipeSettleUntil = Date().addingTimeInterval(1.2)
                     // The revealed screen is now the current one.
                     if !KonvoStore.snapStack.isEmpty { KonvoStore.snapStack.removeLast() }
@@ -574,6 +574,18 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         else { return }
 
         let productId = body["productId"] as? String ?? ""
+
+        if cmd == "shellState" {
+            if let data = productId.data(using: .utf8),
+               let state = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                KonvoShell.active?.update(state)
+            }
+            return
+        }
+        if cmd == "shellAccounts" {
+            KonvoShell.active?.showAccounts()
+            return
+        }
 
         // Fire-and-forget appearance switch: the bundled onboarding runs
         // pinned Light (set at startup in Rust); "dark" pins the S5-S7
@@ -733,7 +745,7 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         // The native app's little tap when a message sends. Fire-and-forget.
         if cmd == "haptic" {
             DispatchQueue.main.async {
-                KonvoStore.haptic.impactOccurred()
+                if !UserDefaults.standard.bool(forKey: "konvoHapticsDisabled") { KonvoStore.haptic.impactOccurred() }
             }
             return
         }
@@ -755,7 +767,14 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         // instead of run().
         if cmd == "cookieSave" || cmd == "cookieRestore" {
             let wantsRestore = cmd == "cookieRestore"
+            let epoch = Self.sessionEpoch
             Task { @MainActor in
+                await Self.acquireSession()
+                defer { Self.releaseSession() }
+                guard epoch == Self.sessionEpoch else {
+                    webView.evaluateJavaScript("window.__konvoStoreReply(\(id), {ok:false,restored:false,n:0})", completionHandler: nil)
+                    return
+                }
                 let store = webView.configuration.websiteDataStore.httpCookieStore
                 var reply: [String: Any]
                 if wantsRestore {
@@ -773,14 +792,20 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
                     }
                 } else {
                     let ig = await Self.igCookies(store)
-                    Self.writeCookieSnapshot(ig)
                     // The page sends {username, pic} for the switcher.
                     let meta = productId.data(using: .utf8)
                         .flatMap { try? JSONSerialization.jsonObject(with: $0) }
                         as? [String: Any] ?? [:]
+                    if let expected = meta["userId"] as? String,
+                       expected != (ig.first(where: { $0.name == "ds_user_id" })?.value ?? "") {
+                        webView.evaluateJavaScript("window.__konvoStoreReply(\(id), {ok:false,n:0})", completionHandler: nil)
+                        return
+                    }
+                    Self.writeCookieSnapshot(ig)
                     Self.saveAccount(ig, meta: meta)
                     if ig.contains(where: { $0.name == "sessionid" }) {
                         UserDefaults.standard.removeObject(forKey: Self.addingKey)
+                        UserDefaults.standard.removeObject(forKey: "konvoPreviousAccount")
                     }
                     reply = ["ok": true, "n": ig.count]
                 }
@@ -954,9 +979,23 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
     // Instagram's login. accountRemove <id>: forget it; removing the
     // active one signs this device out of it and moves to the next saved
     // account, or to the login page when none is left.
+    @MainActor private static var sessionLocked = false
+    @MainActor private static var sessionWaiters: [CheckedContinuation<Void, Never>] = []
+    @MainActor static var sessionEpoch = 0
+    @MainActor static func acquireSession() async {
+        if !sessionLocked { sessionLocked = true; return }
+        await withCheckedContinuation { sessionWaiters.append($0) }
+    }
+    @MainActor static func releaseSession() {
+        if sessionWaiters.isEmpty { sessionLocked = false }
+        else { sessionWaiters.removeFirst().resume() }
+    }
+
     @MainActor
     static func accountCommand(_ cmd: String, _ arg: String,
                                _ webView: WKWebView) async -> [String: Any] {
+        await acquireSession()
+        defer { releaseSession() }
         let store = webView.configuration.websiteDataStore.httpCookieStore
         let live = await igCookies(store)
         let current = live.first(where: { $0.name == "ds_user_id" })?.value ?? ""
@@ -965,15 +1004,22 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         var toLogin = false
         switch cmd {
         case "accounts":
-            break
+            if !defaults.bool(forKey: addingKey) {
+                let meta = arg.data(using: .utf8)
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any] ?? [:]
+                saveAccount(live, meta: meta["userId"] as? String == current ? meta : [:])
+            }
         case "accountSwitch":
-            guard arg != current,
+            guard (arg != current || defaults.bool(forKey: addingKey)),
                   let row = readAccounts().first(where: { $0["id"] as? String == arg })
             else { return ["ok": false] }
             saveAccount(live)
             target = row
         case "accountAdd":
-            saveAccount(live)
+            if !defaults.bool(forKey: addingKey) {
+                saveAccount(live)
+                defaults.set(current, forKey: "konvoPreviousAccount")
+            }
             toLogin = true
         case "accountRemove":
             let rest = readAccounts().filter { $0["id"] as? String != arg }
@@ -985,13 +1031,16 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
             return ["ok": false]
         }
         if let target {
+            sessionEpoch += 1
             let jar = cookies(fromRows: target["cookies"] as? [[String: Any]] ?? [])
             for c in live { await store.deleteCookie(c) }
             for c in jar { await store.setCookie(c) }
             writeCookieSnapshot(jar)
             defaults.removeObject(forKey: addingKey)
+            defaults.removeObject(forKey: "konvoPreviousAccount")
             webView.load(URLRequest(url: URL(string: "https://www.instagram.com/direct/inbox/")!))
         } else if toLogin {
+            sessionEpoch += 1
             for c in live { await store.deleteCookie(c) }
             try? FileManager.default.removeItem(at: cookieFile)
             defaults.set(true, forKey: addingKey)
@@ -1002,7 +1051,8 @@ public class KonvoStore: NSObject, WKScriptMessageHandler {
         }
         let moved = target != nil || toLogin
         return ["ok": true, "moved": moved, "current": moved ? "" : current,
-                "accounts": list]
+                "accounts": list, "adding": defaults.bool(forKey: addingKey),
+                "previous": defaults.string(forKey: "konvoPreviousAccount") ?? ""]
     }
 
     // The free trial a product carries, in days, only when THIS user is
@@ -2069,5 +2119,573 @@ final class InviteClaimController: UIViewController {
             status.text = why[(r?["reason"] as? String) ?? ""]
                 ?? (code == 0 ? "No connection. Try again." : "Could not claim right now. Try again.")
         }
+    }
+}
+
+
+// Native settings rows use system fonts, colors, and self-sizing cells.
+@MainActor
+private final class KonvoSettingsList: UITableViewController {
+    struct Row {
+        let title: String
+        var detail: String = ""
+        var icon: String = ""
+        var checked = false
+        var destructive = false
+        var action: (() -> Void)?
+    }
+    struct Section {
+        let title: String
+        var footer: String = ""
+        var rows: [Row]
+    }
+    var sections: [Section] = [] { didSet { if isViewLoaded { tableView.reloadData() } } }
+    var refresh: (() -> Void)?
+    var onClose: (() -> Void)?
+    init(_ title: String) {
+        super.init(style: .insetGrouped)
+        self.title = title
+    }
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        tableView.rowHeight = UITableView.automaticDimension
+        tableView.estimatedRowHeight = 60
+        tableView.cellLayoutMarginsFollowReadableWidth = true
+        if navigationController?.viewControllers.first === self {
+            navigationItem.rightBarButtonItem = UIBarButtonItem(barButtonSystemItem: .done, target: self, action: #selector(done))
+        }
+    }
+    override func viewWillAppear(_ animated: Bool) { super.viewWillAppear(animated); refresh?() }
+    @objc private func done() { dismiss(animated: true, completion: onClose) }
+    override func numberOfSections(in tableView: UITableView) -> Int { sections.count }
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int { sections[section].rows.count }
+    override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? { sections[section].title }
+    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        let text = sections[section].footer
+        return text.isEmpty ? nil : text
+    }
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let row = sections[indexPath.section].rows[indexPath.row]
+        let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
+        var content = cell.defaultContentConfiguration()
+        content.text = row.title
+        content.secondaryText = row.detail.isEmpty ? nil : row.detail
+        content.image = row.icon.isEmpty ? nil : UIImage(systemName: row.icon)
+        content.textProperties.numberOfLines = 0
+        content.secondaryTextProperties.numberOfLines = 0
+        if row.destructive { content.textProperties.color = .systemRed }
+        cell.contentConfiguration = content
+        cell.accessoryType = row.checked ? .checkmark : row.action == nil ? .none : .disclosureIndicator
+        cell.selectionStyle = row.action == nil ? .none : .default
+        cell.isAccessibilityElement = true
+        cell.accessibilityLabel = row.title + (row.detail.isEmpty ? "" : ", " + row.detail)
+        cell.accessibilityTraits = row.action == nil ? .staticText : .button
+        if row.checked { cell.accessibilityTraits.insert(.selected) }
+        return cell
+    }
+    override func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat { UITableView.automaticDimension }
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        sections[indexPath.section].rows[indexPath.row].action?()
+    }
+}
+
+// Native chrome owns presentation, while WebKit/Tauri retain their delegates.
+@objc(KonvoShell)
+@MainActor
+final class KonvoShell: UIViewController, UITabBarDelegate {
+    static var active: KonvoShell?
+    private weak var webView: WKWebView?
+    private let bar = UITabBar()
+    private let progress = UIProgressView(progressViewStyle: .bar)
+    private let recovery = UIView()
+    private let recoveryText = UILabel()
+    private var height: NSLayoutConstraint?
+    // iOS 26+ floating tab bars need room for their outer margins and labels.
+    private var barHeight: CGFloat { if #available(iOS 26.0, *) { return 88 }; return 50 }
+    private var observations: [NSKeyValueObservation] = []
+    private var keyboardToken: NSObjectProtocol?
+    private var loadTimeout: DispatchWorkItem?
+    private var loadGeneration = 0
+    private var actionInFlight = false
+    private var accountBusy = false
+    private var currentTab: UITabBarItem?
+
+    @objc static func install(_ webView: WKWebView, controller: UIViewController) {
+        guard active == nil else { return }
+        let shell = KonvoShell()
+        active = shell
+        shell.webView = webView
+        // UIKit containment gives sheets a presenter that owns the visible
+        // content. Keep Tauri's controller and WebKit delegates intact.
+        controller.addChild(shell)
+        let root = shell.view!
+        root.backgroundColor = .systemBackground
+        root.translatesAutoresizingMaskIntoConstraints = false
+        controller.view.addSubview(root)
+        NSLayoutConstraint.activate([
+            root.topAnchor.constraint(equalTo: controller.view.topAnchor),
+            root.bottomAnchor.constraint(equalTo: controller.view.bottomAnchor),
+            root.leadingAnchor.constraint(equalTo: controller.view.leadingAnchor),
+            root.trailingAnchor.constraint(equalTo: controller.view.trailingAnchor)
+        ])
+        webView.removeFromSuperview()
+        root.addSubview(webView)
+        shell.didMove(toParent: controller)
+        let titles = ["Messages", "Stories", "Profile", "Settings"]
+        let icons = ["bubble.left.and.bubble.right", "circle.dashed", "person.crop.circle", "gearshape"]
+        shell.bar.items = titles.enumerated().map {
+            UITabBarItem(title: $0.element, image: UIImage(systemName: icons[$0.offset]), tag: $0.offset)
+        }
+        shell.bar.delegate = shell
+        shell.bar.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(shell.bar)
+        shell.height = shell.bar.heightAnchor.constraint(equalToConstant: shell.barHeight)
+        NSLayoutConstraint.activate([
+            shell.bar.leadingAnchor.constraint(equalTo: root.safeAreaLayoutGuide.leadingAnchor),
+            shell.bar.trailingAnchor.constraint(equalTo: root.safeAreaLayoutGuide.trailingAnchor),
+            shell.bar.bottomAnchor.constraint(equalTo: root.safeAreaLayoutGuide.bottomAnchor),
+            shell.height!, webView.bottomAnchor.constraint(equalTo: shell.bar.topAnchor),
+            webView.topAnchor.constraint(equalTo: root.safeAreaLayoutGuide.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: root.safeAreaLayoutGuide.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: root.safeAreaLayoutGuide.trailingAnchor)
+        ])
+        shell.installRecovery(in: root, above: webView)
+        shell.keyboardToken = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main
+        ) { [weak shell] note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
+            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+            Task { @MainActor in
+                guard let shell, let window = shell.webView?.window else { return }
+                let keyboard = window.convert(frame, from: nil)
+                let visible = keyboard.intersects(window.bounds) && keyboard.minY < window.bounds.maxY
+                shell.bar.isHidden = visible
+                shell.height?.constant = visible ? 0 : shell.barHeight
+                UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : duration) {
+                    shell.webView?.superview?.layoutIfNeeded()
+                }
+            }
+        }
+        shell.observations.append(webView.observe(\.url, options: [.new]) { [weak shell] _, _ in
+            Task { @MainActor in shell?.applyAppearance(); shell?.readState() }
+        })
+        shell.observations.append(webView.observe(\.isLoading, options: [.initial, .new]) { [weak shell] view, _ in
+            let loading = view.isLoading
+            Task { @MainActor in shell?.loadingChanged(loading) }
+        })
+        shell.observations.append(webView.observe(\.estimatedProgress, options: [.initial, .new]) { [weak shell] view, _ in
+            let value = Float(view.estimatedProgress)
+            Task { @MainActor in shell?.progress.setProgress(value, animated: false) }
+        })
+        DispatchQueue.main.async { [weak shell] in shell?.applyAppearance(); shell?.readState() }
+    }
+
+    private func installRecovery(in root: UIView, above webView: WKWebView) {
+        progress.translatesAutoresizingMaskIntoConstraints = false
+        progress.isHidden = true
+        progress.accessibilityLabel = "Loading Instagram"
+        root.addSubview(progress)
+        recovery.translatesAutoresizingMaskIntoConstraints = false
+        recovery.backgroundColor = .systemBackground
+        recovery.isHidden = true
+        root.addSubview(recovery)
+        recoveryText.numberOfLines = 0
+        recoveryText.textAlignment = .center
+        recoveryText.font = .preferredFont(forTextStyle: .body)
+        recoveryText.adjustsFontForContentSizeCategory = true
+        let retry = UIButton(type: .system)
+        retry.setTitle("Try again", for: .normal)
+        retry.titleLabel?.font = .preferredFont(forTextStyle: .headline)
+        retry.titleLabel?.adjustsFontForContentSizeCategory = true
+        retry.addTarget(self, action: #selector(retryPage), for: .touchUpInside)
+        retry.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        let keep = UIButton(type: .system)
+        keep.setTitle("Keep viewing page", for: .normal)
+        keep.titleLabel?.font = .preferredFont(forTextStyle: .body)
+        keep.titleLabel?.adjustsFontForContentSizeCategory = true
+        keep.heightAnchor.constraint(greaterThanOrEqualToConstant: 44).isActive = true
+        keep.addTarget(self, action: #selector(keepViewing), for: .touchUpInside)
+        let stack = UIStackView(arrangedSubviews: [recoveryText, retry, keep])
+        stack.axis = .vertical
+        stack.spacing = 16
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        recovery.addSubview(stack)
+        NSLayoutConstraint.activate([
+            progress.topAnchor.constraint(equalTo: webView.topAnchor),
+            progress.leadingAnchor.constraint(equalTo: webView.leadingAnchor),
+            progress.trailingAnchor.constraint(equalTo: webView.trailingAnchor),
+            recovery.topAnchor.constraint(equalTo: webView.topAnchor),
+            recovery.bottomAnchor.constraint(equalTo: webView.bottomAnchor),
+            recovery.leadingAnchor.constraint(equalTo: webView.leadingAnchor),
+            recovery.trailingAnchor.constraint(equalTo: webView.trailingAnchor),
+            stack.centerYAnchor.constraint(equalTo: recovery.centerYAnchor),
+            stack.leadingAnchor.constraint(equalTo: recovery.leadingAnchor, constant: 24),
+            stack.trailingAnchor.constraint(equalTo: recovery.trailingAnchor, constant: -24)
+        ])
+    }
+
+    private func evaluate(_ script: String, completion: @escaping (Any?, Error?) -> Void) {
+        guard let webView else {
+            completion(nil, NSError(domain: "KonvoShell", code: 2, userInfo: nil))
+            return
+        }
+        var answered = false
+        let timeout = DispatchWorkItem {
+            guard !answered else { return }
+            answered = true
+            completion(nil, NSError(domain: "KonvoShell", code: 1,
+                                    userInfo: [NSLocalizedDescriptionKey: "Page did not respond"]))
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6, execute: timeout)
+        webView.evaluateJavaScript(script) { value, error in
+            guard !answered else { return }
+            answered = true
+            timeout.cancel()
+            completion(value, error)
+        }
+    }
+
+    private func loadingChanged(_ loading: Bool) {
+        loadGeneration += 1
+        loadTimeout?.cancel()
+        progress.isHidden = !loading
+        if !loading { readState(); return }
+        recovery.isHidden = true
+        let generation = loadGeneration
+        let timeout = DispatchWorkItem { [weak self] in
+            guard let self, self.loadGeneration == generation else { return }
+            self.showFailure("Instagram is taking longer than expected to load. Check your connection or try again.")
+        }
+        loadTimeout = timeout
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25, execute: timeout)
+    }
+
+    private func readState() {
+        guard let webView, !webView.isLoading else { return }
+        let generation = loadGeneration
+        evaluate("window.__konvoShellState ? window.__konvoShellState() : ({content:!!(document.body && document.body.textContent.trim())})") { [weak self] value, error in
+            guard let self, generation == self.loadGeneration else { return }
+            if let state = value as? [String: Any], error == nil {
+                if state["ready"] != nil { self.update(state) }
+                else if state["content"] as? Bool == true { self.recovery.isHidden = true; self.currentTab = nil; self.bar.selectedItem = nil }
+                else { self.showFailure("Instagram couldn't finish loading. Try again.") }
+            } else { self.showFailure("The page is unavailable. Try again.") }
+        }
+    }
+
+    func update(_ state: [String: Any]) {
+        let tab = state["tab"] as? String ?? "other"
+        let index = ["messages", "stories", "profile"].firstIndex(of: tab)
+        currentTab = state["ready"] as? Bool == true ? index.flatMap { bar.items?[$0] } : nil
+        bar.selectedItem = currentTab
+        recovery.isHidden = true
+    }
+
+    private func showFailure(_ text: String) {
+        progress.isHidden = true
+        recoveryText.text = text
+        recovery.isHidden = false
+        UIAccessibility.post(notification: .layoutChanged, argument: recoveryText)
+    }
+
+    private func presentSheet(_ controller: UIViewController) {
+        guard shellWindow != nil else {
+            showFailure("The app isn't ready to show this screen. Try again.")
+            return
+        }
+        let show = { [weak self] in self?.present(controller, animated: true) }
+        if let nav = presentedViewController as? UINavigationController,
+           let top = nav.topViewController, controller is UIAlertController {
+            if let alert = top.presentedViewController {
+                alert.dismiss(animated: true) { top.present(controller, animated: true) }
+            } else { top.present(controller, animated: true) }
+        } else if let current = presentedViewController {
+            if current.isBeingDismissed, let transition = current.transitionCoordinator {
+                transition.animate(alongsideTransition: nil) { _ in show() }
+            } else { current.dismiss(animated: true) { show() } }
+        } else { show() }
+    }
+
+    private func notice(_ title: String, _ message: String) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        presentSheet(alert)
+    }
+
+    // Check the actual composer, and never silently continue when WebKit
+    // cannot answer. Keep the old tab selected until content reports a move.
+    private func protectDraft(alwaysAsk: Bool = false, then operation: @escaping () -> Void) {
+        guard !actionInFlight, !accountBusy, webView != nil else { return }
+        actionInFlight = true
+        evaluate("window.__konvoShellState ? window.__konvoShellState().draft : null") { [weak self] value, error in
+            guard let self else { return }
+            self.actionInFlight = false
+            let unknown = error != nil || !(value is Bool)
+            if alwaysAsk || unknown || value as? Bool == true {
+                let alert = UIAlertController(title: "Leave this page?", message: "Unsent text may be lost. Stay here to finish it, or continue.", preferredStyle: .alert)
+                alert.addAction(UIAlertAction(title: "Stay", style: .cancel))
+                alert.addAction(UIAlertAction(title: "Continue", style: .default) { _ in operation() })
+                self.presentSheet(alert)
+            } else { operation() }
+        }
+    }
+
+    private func adapter(_ action: String) {
+        guard let host = webView?.url?.host, KonvoStore.isInstagram(host) else {
+            notice("Finish signing in", "Complete Instagram's sign-in screen first."); return
+        }
+        protectDraft { [weak self] in
+            guard let self, self.webView != nil else { return }
+            self.actionInFlight = true
+            evaluate("window.__konvoShellAction && window.__konvoShellAction('\(action)')") { [weak self] result, error in
+                guard let self else { return }
+                self.actionInFlight = false
+                if error != nil || (result as? Bool) != true {
+                    self.notice("Page isn't ready", "Wait for Instagram to finish loading, or use Try again.")
+                    self.readState()
+                } else { self.readState() }
+            }
+        }
+    }
+
+    private func sheet(_ title: String) -> UIAlertController {
+        let sheet = UIAlertController(title: title, message: nil, preferredStyle: .actionSheet)
+        if let popover = sheet.popoverPresentationController {
+            popover.sourceView = bar; popover.sourceRect = bar.bounds
+        }
+        sheet.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        return sheet
+    }
+
+    private func showList(_ list: KonvoSettingsList) {
+        list.onClose = { [weak self] in
+            guard let self else { return }
+            self.bar.selectedItem = self.currentTab
+            self.readState()
+        }
+        if let nav = presentedViewController as? UINavigationController {
+            nav.pushViewController(list, animated: true)
+        } else {
+            let nav = UINavigationController(rootViewController: list)
+            nav.modalPresentationStyle = .fullScreen
+            presentSheet(nav)
+        }
+    }
+
+    func showAccounts() {
+        guard !accountBusy, !actionInFlight, webView != nil else { return }
+        let list = KonvoSettingsList("Accounts")
+        list.sections = [.init(title: "Saved accounts", rows: [.init(title: "Loading accounts…")])]
+        list.refresh = { [weak self, weak list] in
+            guard let self, let list else { return }
+            self.loadAccounts(into: list)
+        }
+        showList(list)
+    }
+
+    private func loadAccounts(into list: KonvoSettingsList) {
+        guard !accountBusy, let webView else { return }
+        accountBusy = true
+        // Metadata comes from this document and is bound to its account ID.
+        evaluate("window.__konvoShellState ? JSON.stringify(window.__konvoShellState().account) : ''") { [weak self, weak list] value, _ in
+            guard let self else { return }
+            Task { @MainActor in
+                let result = await KonvoStore.accountCommand("accounts", value as? String ?? "", webView)
+                self.accountBusy = false
+                guard let list else { return }
+                let current = result["current"] as? String ?? ""
+                let previous = result["previous"] as? String ?? ""
+                let rows = result["accounts"] as? [[String: Any]] ?? []
+                var accounts: [KonvoSettingsList.Row] = rows.compactMap { row in
+                    guard let id = row["id"] as? String else { return nil }
+                    let username = row["username"] as? String ?? ""
+                    let label = username.isEmpty ? "Saved account \(id.suffix(4))" : username
+                    return .init(title: label, detail: id == current ? "Active account" : "Tap to switch or remove", icon: "person.crop.circle", checked: id == current, action: { [weak self] in
+                        self?.manageAccount(id, label: label, current: current)
+                    })
+                }
+                if accounts.isEmpty { accounts = [.init(title: "No saved accounts", detail: "Sign in to save an account on this device.")] }
+                var actions: [KonvoSettingsList.Row] = []
+                if result["adding"] as? Bool == true, rows.contains(where: { $0["id"] as? String == previous }) {
+                    actions.append(.init(title: "Cancel sign-in and return", icon: "arrow.uturn.backward", action: { [weak self] in self?.account("accountSwitch", previous) }))
+                }
+                actions.append(.init(title: "Add account", icon: "person.badge.plus", action: { [weak self] in self?.account("accountAdd", "") }))
+                list.sections = [
+                    .init(title: "Saved accounts", footer: "Sign-ins stay on this device. Removing an account from Konvo does not delete the Instagram account.", rows: accounts),
+                    .init(title: "Sign in", rows: actions)
+                ]
+            }
+        }
+    }
+
+    private func manageAccount(_ id: String, label: String, current: String) {
+        let choices = sheet(label)
+        if id != current {
+            choices.addAction(UIAlertAction(title: "Switch to account", style: .default) { [weak self] _ in self?.account("accountSwitch", id) })
+        }
+        choices.addAction(UIAlertAction(title: "Remove from Konvo…", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            let confirm = UIAlertController(title: "Remove \(label)?", message: "Its saved sign-in will be removed from this app.", preferredStyle: .alert)
+            confirm.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+            confirm.addAction(UIAlertAction(title: "Remove", style: .destructive) { [weak self] _ in
+                self?.account("accountRemove", id, leavesPage: id == current)
+            })
+            self.presentSheet(confirm)
+        })
+        presentSheet(choices)
+    }
+
+    private func account(_ command: String, _ id: String, leavesPage: Bool = true) {
+        let operation = { [weak self] in
+            guard let self, !self.accountBusy, let webView = self.webView else { return }
+            self.accountBusy = true
+            self.bar.isUserInteractionEnabled = false
+            Task { @MainActor in
+                let result = await KonvoStore.accountCommand(command, id, webView)
+                self.accountBusy = false
+                self.bar.isUserInteractionEnabled = true
+                if result["ok"] as? Bool != true { self.notice("Couldn't update account", "Try again after the page finishes loading.") }
+            }
+        }
+        let run = { [weak self] in
+            guard let self else { return }
+            if let nav = self.presentedViewController as? UINavigationController {
+                nav.dismiss(animated: true, completion: operation)
+            } else { operation() }
+        }
+        if leavesPage { protectDraft(then: run) } else { run() }
+    }
+
+    // A full-screen settings presentation detaches the underlying web view.
+    // Prefer the visible controller's window when applying its color scheme.
+    private var shellWindow: UIWindow? {
+        presentedViewController?.viewIfLoaded?.window ?? viewIfLoaded?.window
+            ?? webView?.window ?? parent?.viewIfLoaded?.window
+    }
+
+    private func applyAppearance() {
+        guard let window = shellWindow else { return }
+        window.overrideUserInterfaceStyle = UIUserInterfaceStyle(rawValue: UserDefaults.standard.integer(forKey: "konvoShellAppearance")) ?? .unspecified
+    }
+
+    @objc private func keepViewing() {
+        recovery.isHidden = true
+        loadTimeout?.cancel()
+    }
+
+    @objc private func retryPage() {
+        protectDraft(alwaysAsk: true) { [weak self] in self?.webView?.reload() }
+    }
+
+    private func settings() {
+        guard !accountBusy, !actionInFlight else { return }
+        let list = KonvoSettingsList("Settings")
+        list.refresh = { [weak self, weak list] in
+            guard let self, let list else { return }
+            let appearance = ["System", "Light", "Dark"]
+            let raw = UserDefaults.standard.integer(forKey: "konvoShellAppearance")
+            let name = appearance.indices.contains(raw) ? appearance[raw] : "System"
+            list.sections = [
+                .init(title: "Accounts", rows: [
+                    .init(title: "Manage accounts", detail: "Switch accounts, add a sign-in, or remove a saved account", icon: "person.2", action: { [weak self] in self?.showAccounts() })
+                ]),
+                .init(title: "App", rows: [
+                    .init(title: "Appearance", detail: name, icon: "circle.lefthalf.filled", action: { [weak self] in self?.appearanceSettings() }),
+                    .init(title: "Haptic feedback", detail: UserDefaults.standard.bool(forKey: "konvoHapticsDisabled") ? "Off" : "On", icon: "hand.tap", action: { [weak self] in self?.hapticSettings() }),
+                    .init(title: "iPhone notification settings", detail: "Manage Konvo's system permissions", icon: "bell.badge", action: { [weak self] in self?.openSystemSettings() })
+                ]),
+                .init(title: "Instagram", footer: "These screens are provided by Instagram. Options can vary by account and Instagram's web support.", rows: [
+                    .init(title: "Instagram settings", detail: "Privacy, messages, notifications, and account options", icon: "gearshape", action: { [weak self] in self?.settingsDestination("instagramSettings") }),
+                    .init(title: "Edit profile", icon: "person.crop.circle", action: { [weak self] in self?.settingsDestination("editProfile") }),
+                    .init(title: "Instagram activity", detail: "Likes, replies, and other activity", icon: "heart", action: { [weak self] in self?.settingsDestination("notifications") })
+                ]),
+                .init(title: "Troubleshooting", rows: [
+                    .init(title: "Reload Instagram…", detail: "You'll be warned before leaving unsent text", icon: "arrow.clockwise", action: { [weak self] in self?.settingsReload() })
+                ]),
+                .init(title: "About", rows: [
+                    .init(title: "About Konvo", detail: "Features, privacy, and app version", icon: "info.circle", action: { [weak self] in self?.aboutSettings() })
+                ])
+            ]
+        }
+        showList(list)
+    }
+
+    private func appearanceSettings() {
+        let list = KonvoSettingsList("Appearance")
+        list.refresh = { [weak self, weak list] in
+            guard let self, let list else { return }
+            let value = UserDefaults.standard.integer(forKey: "konvoShellAppearance")
+            list.sections = [.init(title: "Color scheme", rows: [("System", 0), ("Light", 1), ("Dark", 2)].map { label, setting in
+                .init(title: label, checked: setting == value, action: { [weak self, weak list] in
+                    UserDefaults.standard.set(setting, forKey: "konvoShellAppearance")
+                    self?.webView?.overrideUserInterfaceStyle = .unspecified
+                    self?.shellWindow?.rootViewController?.overrideUserInterfaceStyle = .unspecified
+                    self?.applyAppearance()
+                    list?.refresh?()
+                })
+            })]
+        }
+        showList(list)
+    }
+
+    private func hapticSettings() {
+        let list = KonvoSettingsList("Haptic feedback")
+        list.refresh = { [weak list] in
+            let disabled = UserDefaults.standard.bool(forKey: "konvoHapticsDisabled")
+            list?.sections = [.init(title: "App feedback", footer: "Controls Konvo's taps and navigation feedback. System keyboard feedback is managed in iPhone Settings.", rows: [("On", false), ("Off", true)].map { label, value in
+                .init(title: label, checked: disabled == value, action: { [weak list] in
+                    UserDefaults.standard.set(value, forKey: "konvoHapticsDisabled")
+                    list?.refresh?()
+                })
+            })]
+        }
+        showList(list)
+    }
+
+    private func aboutSettings() {
+        let list = KonvoSettingsList("About Konvo")
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "—"
+        list.sections = [
+            .init(title: "Konvo", rows: [.init(title: "Version", detail: "\(version) (\(build))")]),
+            .init(title: "Your social space", rows: [.init(title: "Messages and Stories", detail: "Messages, friends' Stories, your profile, and shared media. Home feed, Explore, and endless Reels browsing are blocked.")]),
+            .init(title: "Sign-ins", rows: [.init(title: "Saved on this device", detail: "Konvo keeps protected session cookies to restore and switch accounts. Password entry is handled by Instagram's page. Remove saved sign-ins in Manage accounts.")]),
+            .init(title: "Web features", rows: [.init(title: "Powered by Instagram's website", detail: "Features depend on Instagram's current web interface. This personal build does not add native calling or a story camera.")])
+        ]
+        showList(list)
+    }
+
+    private func openSystemSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+            if !opened { Task { @MainActor in self?.notice("Couldn't open Settings", "Open iPhone Settings and select Konvo.") } }
+        }
+    }
+
+    private func settingsDestination(_ action: String) {
+        if let nav = presentedViewController as? UINavigationController {
+            nav.dismiss(animated: true) { [weak self] in self?.adapter(action) }
+        } else { adapter(action) }
+    }
+
+    private func settingsReload() {
+        protectDraft(alwaysAsk: true) { [weak self] in
+            guard let self else { return }
+            if let nav = self.presentedViewController as? UINavigationController {
+                nav.dismiss(animated: true) { [weak self] in self?.webView?.reload() }
+            } else { self.webView?.reload() }
+        }
+    }
+
+    func tabBar(_ tabBar: UITabBar, didSelect item: UITabBarItem) {
+        // UITabBarDelegate has didSelect; shouldSelect belongs to the
+        // controller delegate. Undo the optimistic selection until the
+        // actual web state confirms navigation (Settings is a sheet).
+        tabBar.selectedItem = currentTab
+        guard !accountBusy, !actionInFlight else { return }
+        if item.tag == 3 { settings() }
+        else if (0..<3).contains(item.tag) { adapter(["messages", "stories", "profile"][item.tag]) }
     }
 }

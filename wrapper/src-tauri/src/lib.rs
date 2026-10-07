@@ -134,6 +134,8 @@ pub fn run() {
             } else {
                 CAGE_SCRIPT.into()
             };
+            #[cfg(target_os = "ios")]
+            let cage: std::borrow::Cow<str> = format!("window.__konvoNativeShell=true;\n{cage}").into();
             let builder = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -237,6 +239,10 @@ pub fn run() {
                     let sv: *mut AnyObject = msg_send![wk, scrollView];
                     // UIScrollViewKeyboardDismissMode.interactive = 2
                     let _: () = msg_send![sv, setKeyboardDismissMode: 2i64];
+
+                    if let Some(cls) = objc2::runtime::AnyClass::get(c"KonvoShell") {
+                        let _: () = msg_send![cls, install: wk, controller: vc];
+                    }
 
                     // The paywall's StoreKit bridge. KonvoStore.swift (in
                     // gen/apple/Sources) implements WKScriptMessageHandler;

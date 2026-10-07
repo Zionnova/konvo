@@ -586,7 +586,7 @@
   var titleSized = false, titleEl = null, titleMo = null;
   function sizeInboxTitle() {
     if (titleSized || !atInbox()) return;
-    var els = document.querySelectorAll("span,h1,div");
+    var els = document.querySelectorAll("span,h1,h2,h3,div");
     for (var i = 0; i < els.length; i++) {
       var el = els[i];
       if (el.childElementCount || el.dataset.imTitle) continue;
@@ -1080,6 +1080,7 @@
       document.documentElement.classList.toggle("im-thread", location.pathname.indexOf("/direct/t/") === 0);
       if (location.pathname.indexOf("/direct/t/") !== 0) closeMsgMenu();
       syncTouchMode();
+      reportShellState();
     }
     if (blocked(location.pathname)) {
       try { window.stop(); } catch (e) {}
@@ -3709,9 +3710,10 @@
   }
   // What the page knows about the signed-in account, for the native save.
   function accountMeta() {
+    if (atInbox() && (!titleEl || !titleEl.isConnected)) { titleSized = false; sizeInboxTitle(); }
     var un = titleEl && titleEl.isConnected ? (titleEl.textContent || "").trim() : "";
-    if (!/^[A-Za-z0-9._]{1,30}$/.test(un)) un = "";
-    return JSON.stringify({ username: un, pic: ownPic(un) });
+    if (!/^[A-Za-z0-9._]{1,30}$/.test(un)) un = myHandle();
+    return JSON.stringify({ username: un, pic: ownPic(un), userId: (document.cookie.match(/(?:^|; )ds_user_id=(\d+)/) || [])[1] || "" });
   }
   // Your own avatar, read off the page: Instagram labels every avatar
   // "<username>'s profile picture" (the same alt hideProfileLink keys on).
@@ -3753,7 +3755,7 @@
           ? u.profile_pic_url : "";
         var un = /^[A-Za-z0-9._]{1,30}$/.test(u.username || "") ? u.username : "";
         rememberHandle(un);
-        storekit("cookieSave", JSON.stringify({ username: un, pic: pic }), function () {});
+        storekit("cookieSave", JSON.stringify({ username: un, pic: pic, userId: uid }), function () {});
       })
       .catch(function () {});
   }
@@ -3896,6 +3898,7 @@
     }
   }
   function openAccounts() {
+    if (window.__konvoNativeShell) { storekit("shellAccounts", ""); return; }
     if (!acctPhone || document.getElementById("im-acct-sheet")) return;
     acctStyle();
     // File the live session first, so the account on screen is in the
@@ -4046,9 +4049,53 @@
       "#im-stories-page .ims-pic{border-color:#000;background-color:#1c1c1e}}";
     (document.head || document.documentElement).appendChild(s);
   }
+  // Small, versioned boundary between native app chrome and web content.
+  // The native shell never constructs selectors for Instagram's interface.
+  if (window.__konvoNativeShell) {
+    var shellStyle = document.createElement("style");
+    shellStyle.textContent = "#im-stories,#im-me,#im-heart{display:none !important}";
+    document.documentElement.appendChild(shellStyle);
+    window.__konvoShellState = function () {
+      var path = location.pathname;
+      var tab = document.getElementById("im-stories-page") || path.indexOf("/stories/") === 0 ? "stories"
+        : path.indexOf("/direct/") === 0 ? "messages"
+        : path === "/accounts/edit/" || (myHandle() && path.toLowerCase() === "/" + myHandle().toLowerCase() + "/") ? "profile" : "other";
+      var draft = false;
+      if (path.indexOf("/direct/t/") === 0) {
+        var fields = document.querySelectorAll('[role="textbox"][contenteditable="true"],textarea');
+        for (var i = 0; i < fields.length; i++) {
+          if (String(fields[i].value || fields[i].textContent || "").trim()) { draft = true; break; }
+        }
+      }
+      return { ready: signedIn(), tab: tab, draft: draft, account: JSON.parse(accountMeta()) };
+    };
+    window.__konvoShellAction = function (action) {
+      if (["messages", "stories", "profile", "notifications", "instagramSettings", "editProfile"].indexOf(action) < 0 || !signedIn()) return false;
+      if (action === "stories") { openStories(); return true; }
+      closeStories();
+      if (action === "instagramSettings" || action === "editProfile") {
+        location.assign(action === "instagramSettings" ? "/accounts/settings/" : "/accounts/edit/");
+        return true;
+      }
+      if (action === "messages") {
+        if (!atInbox()) location.assign("/direct/inbox/");
+        return true;
+      }
+      var button = document.getElementById(action === "profile" ? "im-me" : action === "notifications" ? "im-heart" : "");
+      if (!button) return false;
+      button.click();
+      return true;
+    };
+  }
+
+  function reportShellState() {
+    if (window.__konvoNativeShell && window.__konvoShellState) {
+      storekit("shellState", JSON.stringify(window.__konvoShellState()));
+    }
+  }
   function closeStories() {
     var p = document.getElementById("im-stories-page");
-    if (p && p.parentNode) p.parentNode.removeChild(p);
+    if (p && p.parentNode) { p.parentNode.removeChild(p); reportShellState(); }
   }
   function drawStories(page, list) {
     var body = page.querySelector(".ims-body");
@@ -4103,6 +4150,7 @@
     });
     (document.body || document.documentElement).appendChild(page);
     loadStories(page);
+    reportShellState();
   }
   // The entry: an icon in the inbox header, left of New message, like the
   // app's top bar. Floating above the profile button it covered the right

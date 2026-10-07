@@ -3,7 +3,7 @@
   "private": true,
   "scripts": {
     "tauri": "tauri",
-    "test": "node --check src-tauri/src/cage.js && cd test && node test_bridge.js && node test_accounts.js && node test_gestures.js && node test_stories.js && node test_cage.js && node test_onboarding.js"
+    "test": "node --check src-tauri/src/cage.js && cd test && node test_bridge.js && node test_session_queue.js && node test_native_accounts.js && node test_native_appearance.js && node test_accounts.js && node test_gestures.js && node test_stories.js && node test_cage.js && node test_onboarding.js"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",

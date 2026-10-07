@@ -26,6 +26,7 @@ function boot(path, opts = {}) {
     url: 'https://www.instagram.com' + path, runScripts: 'outside-only', pretendToBeVisual: true,
   });
   const w = dom.window;
+  if (opts.nativeShell) w.__konvoNativeShell = true;
   Object.defineProperty(w.navigator, 'userAgent', { value: IPHONE, configurable: true });
   w.document.cookie = 'ds_user_id=1234567';
   w.document.cookie = 'csrftoken=tok123';
@@ -227,6 +228,55 @@ function touch(dom, type, el, x, y) {
   const bb = bare.window.document.getElementById('im-stories');
   assert(bb.parentElement === bare.window.document.body && !bb.classList.contains('im-docked'),
     'with no header to sit in, it floats as before');
+
+  // Native chrome owns navigation, with no duplicate floating controls.
+  const native = boot('/direct/inbox/', { nativeShell: true });
+  assert.strictEqual(typeof native.window.__konvoShellAction, 'function');
+  assert.strictEqual(native.window.__konvoShellAction('unknown'), false);
+  assert.strictEqual(native.window.__konvoShellAction('stories'), true);
+  await wait(30);
+  assert(native.window.document.getElementById('im-stories-page'));
+  assert.strictEqual(native.window.__konvoShellState().tab, 'stories');
+  assert.strictEqual(native.window.__konvoShellAction('unknown'), false);
+  assert(native.window.document.getElementById('im-stories-page'), 'invalid action cannot close Stories');
+  const stateReports = native.sent.filter(m => m.cmd === 'shellState').map(m => JSON.parse(m.productId));
+  assert(stateReports.some(s => s.tab === 'stories' && s.ready), 'opening Stories reports the actual tab');
+  assert.strictEqual(native.window.__konvoShellAction('messages'), true);
+  assert(!native.window.document.getElementById('im-stories-page'));
+  assert.strictEqual(native.window.__konvoShellState().tab, 'messages');
+  assert.strictEqual(JSON.parse(native.sent.filter(m => m.cmd === 'shellState').at(-1).productId).tab, 'messages');
+  const draft = boot('/direct/t/123/', { nativeShell: true,
+    html: '<div role="textbox" contenteditable="true">Unsent hello</div>' });
+  assert.strictEqual(draft.window.__konvoShellState().draft, true);
+  draft.window.document.querySelector('[role="textbox"]').textContent = '  ';
+  assert.strictEqual(draft.window.__konvoShellState().draft, false);
+  draft.window.document.body.insertAdjacentHTML('beforeend', '<textarea>Another draft</textarea>');
+  assert.strictEqual(draft.window.__konvoShellState().draft, true);
+  const profile = boot('/accounts/edit/', { nativeShell: true });
+  assert.strictEqual(profile.window.__konvoShellState().tab, 'profile');
+  const viewer = boot('/stories/friend/', { nativeShell: true });
+  assert.strictEqual(viewer.window.__konvoShellState().tab, 'stories');
+
+  // Native account lists receive current-document metadata, not the previous account's cached handle.
+  const named = boot('/direct/inbox/', { nativeShell: true, html: '<h2 id="account-heading">burner.test</h2>' });
+  named.window.document.getElementById('account-heading').getBoundingClientRect = () => ({ width: 150, top: 30, bottom: 55 });
+  assert.strictEqual(named.window.__konvoShellState().account.username, 'burner.test');
+  assert.strictEqual(named.window.__konvoShellState().account.userId, '1234567');
+  named.window.__loc.pathname = '/direct/t/22/';
+  named.window.document.getElementById('account-heading').remove();
+  named.window.localStorage.setItem('konvoMe:1234567', 'burner.test');
+  assert.strictEqual(named.window.__konvoShellState().account.username, 'burner.test', 'non-inbox metadata uses per-account handle');
+  assert.strictEqual(native.window.__konvoShellAction('instagramSettings'), true);
+  assert.strictEqual(native.went.at(-1), '/accounts/settings/');
+  assert.strictEqual(native.window.__konvoShellAction('editProfile'), true);
+  assert.strictEqual(native.went.at(-1), '/accounts/edit/');
+
+  const nativeCSS = [...native.window.document.querySelectorAll('style')].map(s => s.textContent).join('');
+  assert(nativeCSS.includes('#im-stories,#im-me,#im-heart{display:none !important}'));
+  assert.strictEqual(bare.window.__konvoShellAction, undefined, 'desktop and fallback retain their existing UI');
+  const loggedOut = boot('/accounts/login/', { nativeShell: true });
+  loggedOut.window.document.cookie = 'ds_user_id=; Max-Age=0';
+  assert.strictEqual(loggedOut.window.__konvoShellAction('stories'), false, 'native actions respect login');
 
   console.log('ALL STORIES TESTS PASS');
   process.exit(0);
