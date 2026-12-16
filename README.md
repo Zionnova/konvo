@@ -1,3 +1,6 @@
+# **DISCLAIMER**
+This is not a finished product, it still has a few issues and is in my opinion, not production ready, feel free to finish the project, honestly I found an easier solution to the problem this app was solving and couldn't be bothered to finish it.
+
 # Konvo: DMs Only
 
 Instagram with only the messages. Konvo is an iPhone app (also on the Mac App Store) that opens straight to your Instagram inbox. The feed, Reels and Explore never load. You sign in on Instagram's own login page inside the app; Konvo never sees your password or your messages, because it is Instagram's website in a caged web view, not a client that talks to Instagram on your behalf.
